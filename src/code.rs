@@ -310,6 +310,12 @@ fn branch_target(instr: &Instruction) -> Option<u64> {
 
 /// The absolute address of a memory operand, when the instruction encodes it.
 fn memory_mention(instr: &Instruction) -> Option<Mention> {
+    // FS/GS displacements are relative to a base this tool does not know, so
+    // they are not followable slot addresses. Ordinary RIP-relative operands
+    // still are.
+    if matches!(instr.segment_prefix(), Register::FS | Register::GS) {
+        return None;
+    }
     if instr.is_ip_rel_memory_operand() {
         return Some(Mention {
             addr: instr.ip_rel_memory_address(),
@@ -1233,7 +1239,6 @@ fn scan_mapping(
 ) -> (Vec<Reference>, bool) {
     let mut found = Vec::new();
     let mut best: HashMap<u64, Reference> = HashMap::new();
-    let mut dropped = false;
     let mut formatter = intel_formatter();
     let mut info_factory = InstructionInfoFactory::new();
     let mut chunk = vec![0_u8; SCAN_CHUNK];
@@ -1267,7 +1272,7 @@ fn scan_mapping(
                 break; // leave the tail for the next chunk
             }
             if control.cancelled() {
-                return finish_scan(cap, found, best, dropped);
+                return finish_scan(cap, found, best, false);
             }
             let instr = decoder.decode();
             let readable = mask
@@ -1286,15 +1291,18 @@ fn scan_mapping(
             if matched.is_empty() {
                 continue;
             }
+            // A display scan cannot use another row, so stop at the first
+            // match beyond the cap. An exact-cap result is not partial; only
+            // this extra match makes it so. Best-per-target keeps going in
+            // case a later match improves the retained reference.
+            if cap == RefCap::Display && found.len() >= XREF_MAX_RESULTS {
+                return finish_scan(cap, found, best, true);
+            }
             let info = info_factory.info(&instr);
             for (target, kind, memory_op) in matched {
                 let loads = memory_op.is_some_and(|index| operand_reads(info, index));
                 let keep = match cap {
-                    RefCap::Display => {
-                        let room = found.len() < XREF_MAX_RESULTS;
-                        dropped |= !room;
-                        room
-                    }
+                    RefCap::Display => true,
                     RefCap::BestPerTarget => best
                         .get(&target)
                         .is_none_or(|existing| !existing.loads && loads),
@@ -1328,7 +1336,7 @@ fn scan_mapping(
         carry_addr = next;
         addr = addr.saturating_add(u64::try_from(len).unwrap_or(0));
     }
-    finish_scan(cap, found, best, dropped)
+    finish_scan(cap, found, best, false)
 }
 
 /// The mapping's collected references, in the shape its cap selected.
@@ -2594,6 +2602,27 @@ mod tests {
             Some(Mention {
                 addr: 0x0040_4040,
                 indexed: true
+            })
+        );
+    }
+
+    #[test]
+    fn segment_relative_mentions_are_not_followable() {
+        // mov rax, fs:[0x2000]
+        let fs = decode(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00]);
+        assert_eq!(memory_mention(&fs), None);
+
+        // mov rax, gs:[rip+0x1000]
+        let gs_rip = decode(&[0x65, 0x48, 0x8b, 0x05, 0x00, 0x10, 0x00, 0x00]);
+        assert_eq!(memory_mention(&gs_rip), None);
+
+        // An ordinary RIP-relative operand stays navigable.
+        let rip = decode(&[0x48, 0x8b, 0x05, 0x00, 0x10, 0x00, 0x00]);
+        assert_eq!(
+            memory_mention(&rip),
+            Some(Mention {
+                addr: 0x2007,
+                indexed: false
             })
         );
     }

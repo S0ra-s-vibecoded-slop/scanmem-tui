@@ -119,19 +119,28 @@ pub struct Target {
     memory: Result<MemIo, String>,
 }
 
+fn open_target_memory(pid: u32, start_time: Option<u64>) -> Result<MemIo, String> {
+    MemIo::open_checked(pid, start_time).map_err(|e| format!("cannot open /proc/{pid}/mem: {e}"))
+}
+
 impl Target {
     pub fn attach(pid: u32, name: String) -> Target {
         // Capture the identity before opening the handle: if the PID changes
         // hands in between, the check inside `open_checked` rejects it.
         let start_time = crate::memio::process_start_time(pid).ok();
-        let memory = MemIo::open_checked(pid, start_time)
-            .map_err(|e| format!("cannot open /proc/{pid}/mem: {e}"));
+        let memory = open_target_memory(pid, start_time);
         Target {
             pid,
             name,
             start_time,
             memory,
         }
+    }
+
+    /// Reopens the handle after the address space changed (exec or a new
+    /// image), still bound to this process instance by its start time.
+    fn reopen_memory(&mut self) {
+        self.memory = open_target_memory(self.pid, self.start_time);
     }
 
     /// The identity a worker must re-check when it opens its own handle.
@@ -370,9 +379,7 @@ impl App {
             return;
         }
         self.last_maps = Instant::now();
-        if self.code.refresh_maps() {
-            self.redraw = true;
-        }
+        self.refresh_code_maps();
     }
 
     fn refresh_stats_if_due(&mut self) {

@@ -70,7 +70,7 @@ impl App {
             Action::SwitchToScripts => self.tab = Tab::Scripts,
             Action::SwitchToCode => {
                 self.ensure_code();
-                self.code.refresh_maps();
+                self.refresh_code_maps();
                 self.tab = Tab::Code;
             }
             Action::OpenInCode => self.open_selected_in_code(),

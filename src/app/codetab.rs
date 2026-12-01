@@ -273,12 +273,13 @@ impl CodeView {
         }
     }
 
-    /// Forgets the old process's addresses and loads the new one's maps.
+    /// Forgets the old process's addresses. Maps are loaded on demand by the
+    /// first Code action, so attaching does not parse a large map table.
     pub fn reset(&mut self, process: Option<ProcessRef>) {
         self.pid = process.map(|process| process.pid);
         self.process = process;
         self.map_revision = self.map_revision.wrapping_add(1);
-        self.mappings = process.and_then(read_process_maps).unwrap_or_default();
+        self.mappings.clear();
         self.selected_mapping = 0;
         self.sidebar = Sidebar::Mappings;
         self.refs.clear();
@@ -328,15 +329,35 @@ impl CodeView {
         let selected = self.selected_mapping().map(|mapping| mapping.start);
         self.mappings = mappings;
         self.map_revision = self.map_revision.wrapping_add(1);
+        // Results are keyed by revision, so older entries can never be used
+        // again; reclaim them now instead of waiting for the recent-list cap.
+        self.ref_cache.clear();
+        self.pointer_cache.clear();
+        self.trace_cache.clear();
+        self.clear_results();
         let starts: Vec<u64> = self.executable().map(|mapping| mapping.start).collect();
         self.selected_mapping = maps::reselect_index(&starts, selected, self.selected_mapping);
         true
     }
 
-    /// Retries a failed maps read for the same process (permissions, or a
-    /// process that was still starting when it was attached).
-    pub fn reload_maps(&mut self) {
-        self.refresh_maps();
+    /// Drops scan and analysis rows computed against an older map snapshot.
+    fn clear_results(&mut self) {
+        self.refs.clear();
+        self.ref_state.select(None);
+        self.ref_range = None;
+        self.ref_label = None;
+        self.pointers.clear();
+        self.pointer_state.select(None);
+        self.pointer_target = None;
+        self.pointer_label = None;
+        self.pointer_trail.clear();
+        self.trace = None;
+        self.trace_suspended = None;
+        self.trace_target = None;
+        self.trace_label = None;
+        self.trace_state.select(None);
+        self.trace_scroll = 0;
+        self.trace_shown = None;
     }
 
     pub fn executable(&self) -> impl Iterator<Item = &Mapping> {
@@ -653,6 +674,29 @@ impl App {
         self.last_maps = Instant::now();
     }
 
+    /// Re-reads Code's maps. A changed snapshot also reopens the memory
+    /// handle, so the hex and disassembly panes never read a previous image
+    /// through a stale `/proc/<pid>/mem` handle.
+    pub(super) fn refresh_code_maps(&mut self) -> bool {
+        let changed = self.code.refresh_maps();
+        if changed {
+            if let Some(target) = &mut self.target {
+                target.reopen_memory();
+            }
+            self.redraw = true;
+        }
+        changed
+    }
+
+    /// Whether the live maps still match the snapshot the Code view holds.
+    /// An unreadable map table (a dead or replaced process) is not current.
+    fn code_maps_current(&self) -> bool {
+        let Some(process) = self.target.as_ref().map(Target::process_ref) else {
+            return false;
+        };
+        read_process_maps(process).is_some_and(|current| current == self.code.mappings)
+    }
+
     /// Loads the maps the first time the tab is needed, and reloads them when
     /// the earlier read failed.
     pub(super) fn ensure_code(&mut self) {
@@ -666,10 +710,10 @@ impl App {
         }
         let process = self.target.as_ref().map(Target::process_ref);
         if self.code.process != process {
-            return self.reset_code(process);
+            self.reset_code(process);
         }
         if self.code.mappings.is_empty() && process.is_some() {
-            self.code.reload_maps();
+            self.refresh_code_maps();
         }
     }
 
@@ -874,7 +918,7 @@ impl App {
         if let Some(mapping) = maps::mapping_at(&self.code.mappings, addr) {
             return Some(mapping.clone());
         }
-        self.code.reload_maps();
+        self.refresh_code_maps();
         maps::mapping_at(&self.code.mappings, addr).cloned()
     }
 
@@ -973,6 +1017,28 @@ impl App {
         }
     }
 
+    /// Records a jump return point, unless it is already the newest one.
+    /// Returns whether a point was pushed.
+    fn remember_jump(&mut self, point: Option<Jump>, remember: bool) -> bool {
+        if !remember {
+            return false;
+        }
+        let Some(point) = point else {
+            return false;
+        };
+        if self.code.history.last() == Some(&point) {
+            return false;
+        }
+        if self.code.history.len() >= HISTORY_LIMIT {
+            self.code.history.remove(0);
+        }
+        self.code.history.push(point);
+        if let Some(suspended) = &mut self.code.trace_suspended {
+            suspended.later_jumps += 1;
+        }
+        true
+    }
+
     /// Decodes around `addr`; `remember` pushes the current view onto the
     /// history first. Keeps the old view when the new one cannot be decoded.
     fn jump_code(&mut self, addr: u64, remember: bool) -> bool {
@@ -985,8 +1051,12 @@ impl App {
             return false;
         };
         if !mapping.executable() {
+            // Capture the pane before `show_data` replaces it; a failed open
+            // must leave the history untouched.
+            let here = self.history_point();
             let shown = self.show_data(addr);
             if shown {
+                self.remember_jump(here, remember);
                 self.suspend_trace();
             }
             return shown;
@@ -1016,21 +1086,7 @@ impl App {
             .iter()
             .position(|line| line.addr == addr)
             .unwrap_or(0);
-        let here = self.history_point();
-        let mut pushed = false;
-        if remember
-            && let Some(here) = here
-            && self.code.history.last() != Some(&here)
-        {
-            if self.code.history.len() >= HISTORY_LIMIT {
-                self.code.history.remove(0);
-            }
-            self.code.history.push(here);
-            pushed = true;
-        }
-        if pushed && let Some(suspended) = &mut self.code.trace_suspended {
-            suspended.later_jumps += 1;
-        }
+        self.remember_jump(self.history_point(), remember);
         self.code
             .set_window(window, cursor, mapping.start, mapping.end);
         self.code.data = None;
@@ -1335,7 +1391,10 @@ impl App {
         }
         match outcome {
             XrefOutcome::Done(refs) => {
-                if job.revision != self.code.map_revision {
+                // The worker checked the maps when it started; check again
+                // before publishing in case they changed while it scanned.
+                if job.revision != self.code.map_revision || !self.code_maps_current() {
+                    self.refresh_code_maps();
                     return self.say(
                         Level::Warn,
                         "The process's mappings changed during the scan; press f to scan again.",
@@ -1370,7 +1429,8 @@ impl App {
         }
         match outcome {
             PointerOutcome::Done(pointers) => {
-                if job.revision != self.code.map_revision {
+                if job.revision != self.code.map_revision || !self.code_maps_current() {
+                    self.refresh_code_maps();
                     return self.say(
                         Level::Warn,
                         "The process's mappings changed during the scan; press P to scan again.",
@@ -1402,7 +1462,8 @@ impl App {
         self.redraw = true;
         match outcome {
             TraceOutcome::Done(report) => {
-                if job.revision != self.code.map_revision {
+                if job.revision != self.code.map_revision || !self.code_maps_current() {
+                    self.refresh_code_maps();
                     return self.say(
                         Level::Warn,
                         "The process's mappings changed during the trace; press x to analyze again.",
@@ -2351,6 +2412,57 @@ mod tests {
     }
 
     #[test]
+    fn a_mapping_change_clears_results_and_caches() {
+        let mut view = CodeView::new();
+        let pid = std::process::id();
+        let Ok(start_time) = crate::memio::process_start_time(pid) else {
+            return; // no /proc in this environment; nothing to prove
+        };
+        view.pid = Some(pid);
+        view.process = Some(ProcessRef {
+            pid,
+            start_time: Some(start_time),
+        });
+        // An empty snapshot guarantees the first refresh counts as a change.
+        view.mappings.clear();
+        let range = AddrRange::one(0x1000);
+        view.refs = vec![Reference {
+            addr: 0x1000,
+            target: 0x2000,
+            text: "mov".into(),
+            kind: RefKind::RipRelative,
+            loads: true,
+        }];
+        view.ref_state.select(Some(0));
+        view.remember_refs(range, view.refs.clone());
+        view.pointers = vec![Pointer {
+            slot: 0x3000,
+            value: 0x2000,
+        }];
+        view.pointer_state.select(Some(0));
+        view.remember_pointers(0x2000, view.pointers.clone());
+        let report = TraceReport {
+            target: 0x2000,
+            target_label: String::new(),
+            target_kind: None,
+            refs: Vec::new(),
+            paths: Vec::new(),
+            stats: crate::code::TraceStats::default(),
+        };
+        view.remember_trace(report.clone());
+        view.trace = Some(report);
+
+        assert!(view.refresh_maps());
+        assert_eq!(view.refs.len(), 0);
+        assert_eq!(view.ref_state.selected(), None);
+        assert_eq!(view.pointers.len(), 0);
+        assert!(view.trace.is_none());
+        assert!(view.cached_refs(range).is_none());
+        assert!(view.cached_pointers(0x2000).is_none());
+        assert!(view.cached_trace(0x2000).is_none());
+    }
+
+    #[test]
     fn a_cache_keeps_only_the_newest_entries() {
         let newest = u64::try_from(CACHE_LIMIT).unwrap() + 1;
         let mut cache: Recent<(u32, u64), u64> = Recent::new();
@@ -2402,10 +2514,11 @@ mod tests {
             pid,
             start_time: crate::memio::process_start_time(pid).ok(),
         }));
+        // Reset is lazy now; the first refresh is what loads the maps.
+        view.refresh_maps();
         if view.executable_count() == 0 {
             return; // no /proc in this environment; nothing to prove
         }
-        view.refresh_maps();
         view.selected_mapping = view.executable_count() - 1;
         let start = view.selected_mapping().map(|mapping| mapping.start);
         view.refresh_maps();
