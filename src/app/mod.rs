@@ -109,14 +109,20 @@ pub enum Mode {
     Help,
 }
 
-/// The attached process, and the handle used to read and write its memory.
+/// The attached process, and the handles used to read and write its memory.
 pub struct Target {
     pub pid: u32,
     pub name: String,
     /// Kernel start time, so workers can tell this process from a later one
     /// that reuses the PID.
     start_time: Option<u64>,
+    /// The writable handle used by saved values and scripts. It stays bound
+    /// to the image it was opened against: rebinding it after an exec would
+    /// let an old absolute address write into the new image.
     memory: Result<MemIo, String>,
+    /// Read handle for the Code panes. Unlike `memory`, this one is rebound
+    /// when the address space changes, so browsing never reads a stale image.
+    code_memory: Result<MemIo, String>,
 }
 
 fn open_target_memory(pid: u32, start_time: Option<u64>) -> Result<MemIo, String> {
@@ -129,18 +135,21 @@ impl Target {
         // hands in between, the check inside `open_checked` rejects it.
         let start_time = crate::memio::process_start_time(pid).ok();
         let memory = open_target_memory(pid, start_time);
+        let code_memory = open_target_memory(pid, start_time);
         Target {
             pid,
             name,
             start_time,
             memory,
+            code_memory,
         }
     }
 
-    /// Reopens the handle after the address space changed (exec or a new
-    /// image), still bound to this process instance by its start time.
-    fn reopen_memory(&mut self) {
-        self.memory = open_target_memory(self.pid, self.start_time);
+    /// Rebinds the Code read handle after the address space changed, or after
+    /// an earlier open failed. Retrying on a later refresh matters because a
+    /// transient permission or startup failure should not park Code forever.
+    pub fn refresh_code_memory(&mut self) {
+        self.code_memory = open_target_memory(self.pid, self.start_time);
     }
 
     /// The identity a worker must re-check when it opens its own handle.
@@ -154,6 +163,11 @@ impl Target {
     /// The memory handle, or the reason there isn't one.
     pub fn memory(&self) -> Result<&MemIo, &str> {
         self.memory.as_ref().map_err(String::as_str)
+    }
+
+    /// The Code tab's read handle, or the reason there isn't one.
+    pub fn code_memory(&self) -> Result<&MemIo, &str> {
+        self.code_memory.as_ref().map_err(String::as_str)
     }
 }
 

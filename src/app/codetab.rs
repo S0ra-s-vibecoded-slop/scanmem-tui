@@ -206,6 +206,9 @@ pub struct CodeView {
     pub view_hi: u64,
     /// Pane and address jumped from, so `u` can retrace a jump.
     pub history: Vec<Jump>,
+    /// True when the current hex pane was opened by a jump, so the first `u`
+    /// undoes that jump instead of merely closing the pane.
+    data_jump: bool,
     /// Finished scans per `(pid, revision, range)`, so reopening is instant
     /// only while the maps still match the ones the scan saw.
     ref_cache: Recent<(u32, u64, AddrRange), Vec<Reference>>,
@@ -260,6 +263,7 @@ impl CodeView {
             view_lo: 0,
             view_hi: 0,
             history: Vec::new(),
+            data_jump: false,
             ref_cache: Recent::new(),
             pointer_cache: Recent::new(),
             trace: None,
@@ -302,6 +306,7 @@ impl CodeView {
         self.view_lo = 0;
         self.view_hi = 0;
         self.history.clear();
+        self.data_jump = false;
         self.ref_cache.clear();
         self.pointer_cache.clear();
         self.trace = None;
@@ -327,6 +332,12 @@ impl CodeView {
             return false;
         }
         let selected = self.selected_mapping().map(|mapping| mapping.start);
+        // A window whose mapping was removed or replaced must not stay on
+        // screen: its lines and annotations describe the old image. The code
+        // and hex windows are checked separately because one may be hidden
+        // behind the other.
+        let stale_code = self.code_window_is_stale(&mappings);
+        let stale_data = self.data_window_is_stale(&mappings);
         self.mappings = mappings;
         self.map_revision = self.map_revision.wrapping_add(1);
         // Results are keyed by revision, so older entries can never be used
@@ -335,9 +346,45 @@ impl CodeView {
         self.pointer_cache.clear();
         self.trace_cache.clear();
         self.clear_results();
+        if stale_code {
+            self.clear_code_window();
+        }
+        if stale_data {
+            self.clear_data_window();
+        }
         let starts: Vec<u64> = self.executable().map(|mapping| mapping.start).collect();
         self.selected_mapping = maps::reselect_index(&starts, selected, self.selected_mapping);
         true
+    }
+
+    /// Whether the disassembly window sits in a mapping that the new snapshot
+    /// removed or replaced. A window whose mapping is unchanged stays usable.
+    fn code_window_is_stale(&self, new: &[Mapping]) -> bool {
+        !self.lines.is_empty() && mapping_replaced(&self.mappings, new, self.view_lo)
+    }
+
+    /// The same check for the hex window, using its own mapping bounds.
+    fn data_window_is_stale(&self, new: &[Mapping]) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|data| mapping_replaced(&self.mappings, new, data.lo))
+    }
+
+    /// Drops the disassembly window and its annotations.
+    fn clear_code_window(&mut self) {
+        self.anchor = None;
+        self.lines.clear();
+        self.notes.clear();
+        self.cursor = 0;
+        self.scroll = 0;
+        self.view_lo = 0;
+        self.view_hi = 0;
+    }
+
+    /// Drops the hex window.
+    fn clear_data_window(&mut self) {
+        self.data = None;
+        self.data_jump = false;
     }
 
     /// Drops scan and analysis rows computed against an older map snapshot.
@@ -674,15 +721,18 @@ impl App {
         self.last_maps = Instant::now();
     }
 
-    /// Re-reads Code's maps. A changed snapshot also reopens the memory
+    /// Re-reads Code's maps. A changed snapshot also rebinds the Code read
     /// handle, so the hex and disassembly panes never read a previous image
-    /// through a stale `/proc/<pid>/mem` handle.
+    /// through a stale `/proc/<pid>/mem` handle. The writable handle is
+    /// deliberately left alone: it must not follow an exec into a new image.
     pub(super) fn refresh_code_maps(&mut self) -> bool {
         let changed = self.code.refresh_maps();
+        if let Some(target) = &mut self.target
+            && (changed || target.code_memory().is_err())
+        {
+            target.refresh_code_memory();
+        }
         if changed {
-            if let Some(target) = &mut self.target {
-                target.reopen_memory();
-            }
             self.redraw = true;
         }
         changed
@@ -712,7 +762,13 @@ impl App {
         if self.code.process != process {
             self.reset_code(process);
         }
-        if self.code.mappings.is_empty() && process.is_some() {
+        if process.is_some()
+            && (self.code.mappings.is_empty()
+                || self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.code_memory().is_err()))
+        {
             self.refresh_code_maps();
         }
     }
@@ -760,7 +816,7 @@ impl App {
     /// Whether `addr` currently holds a pointer into executable memory (a
     /// function pointer or vtable slot worth offering to follow).
     fn executable_value(&self, addr: u64) -> Option<u64> {
-        let memory = self.target.as_ref()?.memory().ok()?;
+        let memory = self.target.as_ref()?.code_memory().ok()?;
         let mut buf = [0_u8; 8];
         memory.read_into(addr, &mut buf).ok()?;
         let value = u64::from_le_bytes(buf);
@@ -935,7 +991,11 @@ impl App {
             return false;
         };
         let per_row = self.code.data.as_ref().map_or(16, |data| data.per_row);
-        let Some(memory) = self.target.as_ref().and_then(|target| target.memory().ok()) else {
+        let Some(memory) = self
+            .target
+            .as_ref()
+            .and_then(|target| target.code_memory().ok())
+        else {
             self.say(
                 Level::Warn,
                 "Cannot read this process's memory (try running as root)",
@@ -960,6 +1020,7 @@ impl App {
             per_row,
             scroll: 0,
         });
+        self.code.data_jump = false;
         self.code.focus = CodeFocus::Disassembly;
         self.say(
             Level::Info,
@@ -1057,12 +1118,13 @@ impl App {
             let shown = self.show_data(addr);
             if shown {
                 self.remember_jump(here, remember);
+                self.code.data_jump = remember && here.is_some();
                 self.suspend_trace();
             }
             return shown;
         }
         let decoded = self.target.as_ref().and_then(|target| {
-            let memory = target.memory().ok()?;
+            let memory = target.code_memory().ok()?;
             Some(code::decode_window(
                 memory,
                 addr,
@@ -1090,6 +1152,7 @@ impl App {
         self.code
             .set_window(window, cursor, mapping.start, mapping.end);
         self.code.data = None;
+        self.code.data_jump = false;
         self.suspend_trace();
         self.code.focus = CodeFocus::Disassembly;
         self.tab = Tab::Code;
@@ -1703,7 +1766,11 @@ impl App {
                 "Indexed branch target: the table is known, the chosen entry is not.",
             );
         }
-        let Some(memory) = self.target.as_ref().and_then(|target| target.memory().ok()) else {
+        let Some(memory) = self
+            .target
+            .as_ref()
+            .and_then(|target| target.code_memory().ok())
+        else {
             return self.say(
                 Level::Warn,
                 "Cannot read this process's memory (try running as root)",
@@ -1790,6 +1857,7 @@ impl App {
             self.code.trace_shown = None;
             self.code.focus = CodeFocus::Disassembly;
             self.code.data = None;
+            self.code.data_jump = false;
             self.redraw = true;
             self.say(Level::Info, "Back to the trace report.");
             return;
@@ -1798,7 +1866,18 @@ impl App {
             self.close_trace();
             return;
         }
+        // A hex pane opened by a Go To or Enter is that jump's destination,
+        // so undo the jump rather than merely closing it. A pane opened with
+        // `o` has no history point of its own, so it only closes.
+        if self.code.data.is_some() && self.code.data_jump {
+            self.code.data_jump = false;
+            if let Some(point) = self.code.history.pop() {
+                self.restore_history(point);
+                return;
+            }
+        }
         if self.code.data.take().is_some() {
+            self.code.data_jump = false;
             self.code.focus = CodeFocus::Disassembly;
             self.say(Level::Info, "Back to the disassembly.");
             return;
@@ -2006,7 +2085,11 @@ impl App {
         let Some(anchor) = self.code.lines.get(keep).map(|line| line.addr) else {
             return false;
         };
-        let Some(memory) = self.target.as_ref().and_then(|target| target.memory().ok()) else {
+        let Some(memory) = self
+            .target
+            .as_ref()
+            .and_then(|target| target.code_memory().ok())
+        else {
             return false;
         };
         let window = code::decode_window_forward(memory, anchor, self.code.view_hi);
@@ -2033,7 +2116,11 @@ impl App {
             return false;
         }
         let anchor = first.addr;
-        let Some(memory) = self.target.as_ref().and_then(|target| target.memory().ok()) else {
+        let Some(memory) = self
+            .target
+            .as_ref()
+            .and_then(|target| target.code_memory().ok())
+        else {
             return false;
         };
         let window = code::decode_window(memory, anchor, self.code.view_lo, self.code.view_hi);
@@ -2069,9 +2156,13 @@ impl App {
             }
             return;
         }
-        // Use the handle opened for this attachment rather than reopening the
-        // PID, so a recycled PID cannot supply annotations for the old target.
-        let Some(memory) = self.target.as_ref().and_then(|target| target.memory().ok()) else {
+        // Use the Code read handle, which is rebound when the maps change, so
+        // annotations always describe the image currently on screen.
+        let Some(memory) = self
+            .target
+            .as_ref()
+            .and_then(|target| target.code_memory().ok())
+        else {
             return;
         };
         let saved: Vec<SavedRef<'_>> = self
@@ -2158,6 +2249,16 @@ fn open_scan_handle(process: ProcessRef, mappings: &[Mapping]) -> Result<MemIo, 
             "cannot re-read /proc/{}/maps: {reason}",
             process.pid
         )),
+    }
+}
+
+/// Whether the mapping covering `addr` was removed or replaced between two
+/// snapshots. A mapping that is still present unchanged is safe to keep.
+fn mapping_replaced(old: &[Mapping], new: &[Mapping], addr: u64) -> bool {
+    match (maps::mapping_at(old, addr), maps::mapping_at(new, addr)) {
+        (Some(before), Some(after)) => before != after,
+        (Some(_), None) => true,
+        (None, _) => false,
     }
 }
 
@@ -2409,6 +2510,61 @@ mod tests {
         }));
         assert!(view.cached_refs(range).is_none());
         assert!(view.cached_pointers(0x1000).is_none());
+    }
+
+    #[test]
+    fn a_replaced_mapping_drops_the_window_but_an_unchanged_one_survives() {
+        let old = crate::maps::parse_maps("1000-2000 r-xp 00000000 00:00 1 /bin/a\n");
+        let mut view = CodeView::new();
+        view.mappings = old.clone();
+        view.lines.push(DecodedLine {
+            addr: 0x1000,
+            bytes: vec![0x90],
+            text: "nop".into(),
+            flow: code::Flow::Normal,
+            target: None,
+            mention: None,
+        });
+        view.anchor = Some(0x1000);
+        view.view_lo = 0x1000;
+        view.view_hi = 0x2000;
+
+        let unchanged = old.clone();
+        assert!(!view.code_window_is_stale(&unchanged), "same mapping stays");
+
+        let replaced = crate::maps::parse_maps("1000-2000 rw-p 00000000 00:00 2 /bin/b\n");
+        assert!(
+            view.code_window_is_stale(&replaced),
+            "a mapping replaced at the same base is stale"
+        );
+        let removed = crate::maps::parse_maps("2000-3000 r-xp 00000000 00:00 1 /bin/a\n");
+        assert!(
+            view.code_window_is_stale(&removed),
+            "a window whose mapping vanished is stale"
+        );
+
+        // The hex window has its own bounds and is checked independently.
+        view.data = Some(DataView {
+            window: code::ByteWindow {
+                start: 0x1000,
+                bytes: vec![0; 16],
+                readable: vec![true; 16],
+            },
+            lo: 0x1000,
+            hi: 0x2000,
+            perms: "r-xp".into(),
+            cursor: 0x1000,
+            per_row: 16,
+            scroll: 0,
+        });
+        assert!(
+            !view.data_window_is_stale(&unchanged),
+            "same hex mapping stays"
+        );
+        assert!(
+            view.data_window_is_stale(&replaced),
+            "a replaced hex mapping is stale"
+        );
     }
 
     #[test]
