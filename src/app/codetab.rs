@@ -4,13 +4,13 @@
 //! cross-reference search: which instructions encode a given address? The
 //! disassembly exists to give those hits somewhere to land.
 
-use super::{App, InputKind, Level, Tab};
+use super::{App, InputKind, Level, Tab, Target};
 use crate::code::{
     self, AddrRange, DecodedLine, Mention, Pointer, RefKind, Reference, SavedRef, TraceOptions,
     TracePhase, TraceReport, Window,
 };
 use crate::maps::{self, Mapping, OffsetBase};
-use crate::memio::MemIo;
+use crate::memio::ProcessRef;
 use crate::scanner::ScanControl;
 use ratatui::widgets::ListState;
 use std::collections::{HashMap, VecDeque};
@@ -141,6 +141,14 @@ impl<K: Eq + Hash + Copy, V> Recent<K, V> {
     }
 }
 
+/// A report put aside when a destination was opened. `history_len` is the
+/// jump-history depth at that point: `u` walks back any later jumps first and
+/// restores the report once it reaches this depth.
+pub struct SuspendedTrace {
+    pub report: TraceReport,
+    pub history_len: usize,
+}
+
 /// Everything the Code tab shows. Reset whenever the target changes.
 pub struct CodeView {
     pub pid: Option<u32>,
@@ -189,7 +197,7 @@ pub struct CodeView {
     /// The Analyze report on screen, if any.
     pub trace: Option<TraceReport>,
     /// A report put aside when a path was opened; `u` restores it.
-    pub trace_suspended: Option<TraceReport>,
+    pub trace_suspended: Option<SuspendedTrace>,
     /// The address `r` re-traces and `Esc` returns to in the hex view.
     pub trace_target: Option<u64>,
     pub trace_label: Option<String>,
@@ -652,16 +660,8 @@ impl App {
     pub(super) fn open_code_at(&mut self, addr: u64) {
         self.ensure_code();
         self.tab = Tab::Code;
-        let Some(mapping) = self.mapped_region(addr) else {
-            return self.say(
-                Level::Error,
-                format!("0x{addr:x} is not mapped in this process"),
-            );
-        };
-        if !mapping.executable() {
-            self.show_data(addr);
-            return;
-        }
+        // `jump_code` shows data for a non-executable address and only then
+        // puts an active trace report aside, so a failed open keeps it.
         self.jump_code(addr, true);
     }
 
@@ -718,7 +718,7 @@ impl App {
         if self.job.is_some() || self.range_job.is_some() {
             return self.say(Level::Warn, "scanmem is busy");
         }
-        let Some(pid) = self.target.as_ref().map(|target| target.pid) else {
+        let Some(process) = self.target.as_ref().map(Target::process_ref) else {
             return self.say(Level::Warn, "Pick a process first (p)");
         };
         if self.code.mappings.is_empty() {
@@ -743,7 +743,7 @@ impl App {
         let thread_label = label.clone();
         let spawned = thread::Builder::new().name("trace".into()).spawn(move || {
             run_trace(
-                pid,
+                process,
                 &mappings,
                 target,
                 thread_label.as_deref(),
@@ -916,7 +916,10 @@ impl App {
     /// the report back.
     fn suspend_trace(&mut self) {
         if let Some(report) = self.code.trace.take() {
-            self.code.trace_suspended = Some(report);
+            self.code.trace_suspended = Some(SuspendedTrace {
+                report,
+                history_len: self.code.history.len(),
+            });
         }
     }
 
@@ -1145,7 +1148,7 @@ impl App {
         if self.job.is_some() || self.range_job.is_some() {
             return self.say(Level::Warn, "scanmem is busy");
         }
-        let Some(pid) = self.target.as_ref().map(|target| target.pid) else {
+        let Some(process) = self.target.as_ref().map(Target::process_ref) else {
             return self.say(Level::Warn, "Pick a process first (p)");
         };
         if self.code.executable_count() == 0 {
@@ -1171,7 +1174,7 @@ impl App {
         let spawned = thread::Builder::new()
             .name("xref-scan".into())
             .spawn(move || {
-                run_xref(pid, &mappings, range, &thread_control, &tx);
+                run_xref(process, &mappings, range, &thread_control, &tx);
             });
         match spawned {
             Ok(_) => {}
@@ -1214,10 +1217,13 @@ impl App {
                 "A reference scan is already running (Esc stops it)",
             );
         }
+        if self.trace_job.is_some() {
+            return self.say(Level::Warn, "A trace is already running (Esc stops it)");
+        }
         if self.job.is_some() || self.range_job.is_some() {
             return self.say(Level::Warn, "scanmem is busy");
         }
-        let Some(pid) = self.target.as_ref().map(|target| target.pid) else {
+        let Some(process) = self.target.as_ref().map(Target::process_ref) else {
             return self.say(Level::Warn, "Pick a process first (p)");
         };
         if self.code.mappings.is_empty() {
@@ -1243,7 +1249,7 @@ impl App {
         let spawned = thread::Builder::new()
             .name("pointer-scan".into())
             .spawn(move || {
-                run_pointers(pid, &mappings, target, &thread_control, &tx);
+                run_pointers(process, &mappings, target, &thread_control, &tx);
             });
         match spawned {
             Ok(_) => {}
@@ -1364,12 +1370,16 @@ impl App {
                         "The process's mappings changed during the trace; press x to analyze again.",
                     );
                 }
-                let cancelled = report.stats.cancelled;
-                let report = if cancelled {
-                    *report
+                let mut report = *report;
+                // The worker records a cancel it saw itself; this also catches
+                // one requested after the report was built but before it was
+                // drained. A stopped trace is partial, so never cache it.
+                let cancelled = report.stats.cancelled || job.control.cancelled();
+                if cancelled {
+                    report.stats.cancelled = true;
                 } else {
-                    self.code.remember_trace(*report)
-                };
+                    report = self.code.remember_trace(report);
+                }
                 self.show_trace(report);
                 if cancelled {
                     self.say(
@@ -1657,8 +1667,22 @@ impl App {
 
     /// `u`: undo a jump, close the hex view, leave a list, or return focus.
     pub(super) fn code_back(&mut self) {
-        if let Some(report) = self.code.trace_suspended.take() {
-            self.code.trace = Some(report);
+        if let Some(suspended) = &self.code.trace_suspended {
+            // Later jumps after opening a path stack on top of the report.
+            // Walk those back first; restoring on the first `u` would skip
+            // them and leave stale history behind.
+            if self.code.history.len() > suspended.history_len {
+                if let Some(addr) = self.code.history.pop() {
+                    self.jump_code(addr, false);
+                }
+                return;
+            }
+            let suspended = self
+                .code
+                .trace_suspended
+                .take()
+                .expect("checked just above");
+            self.code.trace = Some(suspended.report);
             self.code.trace_shown = None;
             self.code.focus = CodeFocus::Disassembly;
             self.code.data = None;
@@ -1941,10 +1965,9 @@ impl App {
             }
             return;
         }
-        let Some(pid) = self.code.pid else {
-            return;
-        };
-        let Ok(memory) = MemIo::open(pid) else {
+        // Use the handle opened for this attachment rather than reopening the
+        // PID, so a recycled PID cannot supply annotations for the old target.
+        let Some(memory) = self.target.as_ref().and_then(|target| target.memory().ok()) else {
             return;
         };
         let saved: Vec<SavedRef<'_>> = self
@@ -1962,7 +1985,7 @@ impl App {
         for (line, mention) in &mentions {
             notes.insert(
                 *line,
-                code::describe_mention(&memory, &self.code.mappings, &saved, *mention),
+                code::describe_mention(memory, &self.code.mappings, &saved, *mention),
             );
         }
         if notes != self.code.notes {
@@ -2013,16 +2036,17 @@ fn what(range: AddrRange, label: Option<String>) -> String {
 
 /// The scan thread's body: opens its own memory handle, scans, reports back.
 fn run_xref(
-    pid: u32,
+    process: ProcessRef,
     mappings: &[Mapping],
     range: AddrRange,
     control: &ScanControl,
     tx: &Sender<XrefOutcome>,
 ) {
-    let outcome = match MemIo::open(pid) {
+    let outcome = match process.open() {
         Ok(memory) => XrefOutcome::Done(code::scan(&memory, mappings, range, control)),
         Err(reason) => XrefOutcome::Failed(format!(
-            "cannot open /proc/{pid}/mem: {reason} (try running as root)"
+            "cannot open /proc/{}/mem: {reason} (try running as root)",
+            process.pid
         )),
     };
     let _ = tx.send(outcome);
@@ -2030,16 +2054,17 @@ fn run_xref(
 
 /// The pointer scan's thread body, with the same memory-handle rules.
 fn run_pointers(
-    pid: u32,
+    process: ProcessRef,
     mappings: &[Mapping],
     target: u64,
     control: &ScanControl,
     tx: &Sender<PointerOutcome>,
 ) {
-    let outcome = match MemIo::open(pid) {
+    let outcome = match process.open() {
         Ok(memory) => PointerOutcome::Done(code::scan_pointers(&memory, mappings, target, control)),
         Err(reason) => PointerOutcome::Failed(format!(
-            "cannot open /proc/{pid}/mem: {reason} (try running as root)"
+            "cannot open /proc/{}/mem: {reason} (try running as root)",
+            process.pid
         )),
     };
     let _ = tx.send(outcome);
@@ -2047,7 +2072,7 @@ fn run_pointers(
 
 /// The trace thread's body: one memory handle for every pass.
 fn run_trace(
-    pid: u32,
+    process: ProcessRef,
     mappings: &[Mapping],
     target: u64,
     label: Option<&str>,
@@ -2056,7 +2081,7 @@ fn run_trace(
     tx: &Sender<TraceOutcome>,
 ) {
     let options = TraceOptions::default();
-    let outcome = match MemIo::open(pid) {
+    let outcome = match process.open() {
         Ok(memory) => {
             let report = code::trace_with_progress(
                 &memory,
@@ -2070,7 +2095,8 @@ fn run_trace(
             TraceOutcome::Done(Box::new(report))
         }
         Err(reason) => TraceOutcome::Failed(format!(
-            "cannot open /proc/{pid}/mem: {reason} (try running as root)"
+            "cannot open /proc/{}/mem: {reason} (try running as root)",
+            process.pid
         )),
     };
     let _ = tx.send(outcome);

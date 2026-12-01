@@ -16,7 +16,7 @@ mod scripttab;
 use crate::args::Args;
 use crate::datatype::DataType;
 use crate::freezer::Freezer;
-use crate::memio::MemIo;
+use crate::memio::{MemIo, ProcessRef};
 use crate::scanmem::{Backend, BackendEvent};
 use crate::scanner::Candidate;
 use crate::scripts::engine::{Engine, Label};
@@ -113,13 +113,33 @@ pub enum Mode {
 pub struct Target {
     pub pid: u32,
     pub name: String,
+    /// Kernel start time, so workers can tell this process from a later one
+    /// that reuses the PID.
+    start_time: Option<u64>,
     memory: Result<MemIo, String>,
 }
 
 impl Target {
     pub fn attach(pid: u32, name: String) -> Target {
-        let memory = MemIo::open(pid).map_err(|e| format!("cannot open /proc/{pid}/mem: {e}"));
-        Target { pid, name, memory }
+        // Capture the identity before opening the handle: if the PID changes
+        // hands in between, the check inside `open_checked` rejects it.
+        let start_time = crate::memio::process_start_time(pid).ok();
+        let memory = MemIo::open_checked(pid, start_time)
+            .map_err(|e| format!("cannot open /proc/{pid}/mem: {e}"));
+        Target {
+            pid,
+            name,
+            start_time,
+            memory,
+        }
+    }
+
+    /// The identity a worker must re-check when it opens its own handle.
+    pub fn process_ref(&self) -> ProcessRef {
+        ProcessRef {
+            pid: self.pid,
+            start_time: self.start_time,
+        }
     }
 
     /// The memory handle, or the reason there isn't one.

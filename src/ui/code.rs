@@ -356,7 +356,11 @@ fn report_scroll(
     let max_scroll = total.saturating_sub(height.max(1));
     let mut scroll = current.min(max_scroll);
     if shown != Some(selected) {
-        if let Some(start) = selected_start {
+        // The first render records the selection but keeps the viewport the
+        // opener set; only a later selection change scrolls to its heading.
+        if shown.is_some()
+            && let Some(start) = selected_start
+        {
             scroll = display_rows(&lines[..start], width).min(max_scroll);
         }
         return (scroll, Some(selected));
@@ -927,17 +931,21 @@ mod tests {
     }
 
     #[test]
-    fn report_scroll_counts_wrapped_display_rows() {
+    fn report_scroll_keeps_the_openers_offset_on_the_first_render() {
         let lines = vec![
             Line::from("0123456789abcdefghij"), // wraps at width 10
             Line::from("selected"),
             Line::from("tail"),
         ];
-        let prefix_rows = display_rows(&lines[..1], 10);
-        assert!(prefix_rows > 1, "the long line must wrap");
+        // The opener chose offset 0; the initial selection is recorded
+        // without jumping to its heading.
         let (scroll, shown) = report_scroll(&lines, Some(1), 0, None, 0, 2, 10);
-        assert_eq!(scroll, prefix_rows);
+        assert_eq!(scroll, 0);
         assert_eq!(shown, Some(0));
+        // Once the selection changes after that render, the heading wins.
+        let (scroll, shown) = report_scroll(&lines, Some(1), 1, Some(0), 0, 2, 10);
+        assert!(scroll > 0);
+        assert_eq!(shown, Some(1));
     }
 
     #[test]

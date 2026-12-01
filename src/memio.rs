@@ -5,13 +5,27 @@
 //! repeated "freeze" writes cheap enough to run many times per second.
 
 use crate::datatype::DataType;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 
 pub struct MemIo {
     file: File,
     writable: bool,
+}
+
+/// A PID paired with the start time of the instance it named, so a fresh
+/// handle can be bound to that instance rather than to a recycled PID.
+#[derive(Clone, Copy)]
+pub struct ProcessRef {
+    pub pid: u32,
+    pub start_time: Option<u64>,
+}
+
+impl ProcessRef {
+    pub fn open(self) -> io::Result<MemIo> {
+        MemIo::open_checked(self.pid, self.start_time)
+    }
 }
 
 impl MemIo {
@@ -29,6 +43,31 @@ impl MemIo {
             file,
             writable: false,
         })
+    }
+
+    /// Opens `pid`'s memory only if it is still the process instance that
+    /// had `start_time`. A recycled PID has a different start time, so a
+    /// worker cannot read the replacement's bytes with the old maps.
+    pub fn open_checked(pid: u32, start_time: Option<u64>) -> io::Result<MemIo> {
+        let Some(expected) = start_time else {
+            return MemIo::open(pid);
+        };
+        // Check before opening so a recycled PID is never opened at all, and
+        // again afterwards so a swap between the check and the open is caught.
+        if process_start_time(pid)? != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the process was replaced by another with the same PID",
+            ));
+        }
+        let memory = MemIo::open(pid)?;
+        if process_start_time(pid)? != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the process was replaced by another with the same PID",
+            ));
+        }
+        Ok(memory)
     }
 
     pub fn read_into(&self, addr: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -51,5 +90,52 @@ impl MemIo {
             ));
         }
         self.file.write_all_at(data, addr)
+    }
+}
+
+/// The kernel start time of `pid` in clock ticks since boot. Together with
+/// the PID it identifies one process instance across PID reuse.
+pub fn process_start_time(pid: u32) -> io::Result<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    parse_start_time(&stat)
+}
+
+fn parse_start_time(stat: &str) -> io::Result<u64> {
+    // Field 2 (`comm`) may contain spaces and parentheses, so everything
+    // after it starts at the last ')'. `starttime` is field 22, i.e. the
+    // 20th whitespace-separated token after `comm`.
+    let rest = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed process stat"))?;
+    rest.split_whitespace()
+        .nth(19)
+        .and_then(|field| field.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no start time in process stat"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemIo, parse_start_time, process_start_time};
+
+    #[test]
+    fn start_time_survives_spaces_and_parens_in_comm() {
+        let mut fields: Vec<String> = (3..=21).map(|field| field.to_string()).collect();
+        fields.push("424242".to_string());
+        let stat = format!("123 (a )( b) {}", fields.join(" "));
+        assert_eq!(parse_start_time(&stat).unwrap(), 424_242);
+    }
+
+    #[test]
+    fn a_mismatched_start_time_is_not_opened() {
+        let pid = std::process::id();
+        let Ok(start_time) = process_start_time(pid) else {
+            return; // no /proc in this environment; nothing to prove
+        };
+        if MemIo::open(pid).is_err() {
+            return; // /proc/<pid>/mem is not readable here
+        }
+        assert!(MemIo::open_checked(pid, Some(start_time + 1)).is_err());
+        assert!(MemIo::open_checked(pid, Some(start_time)).is_ok());
     }
 }

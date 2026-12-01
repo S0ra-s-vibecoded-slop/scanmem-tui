@@ -178,7 +178,7 @@ fn parse_line(line: &[u8]) -> Option<Mapping> {
     let inode = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let path = fields
         .next()
-        .map(trim_ascii)
+        .map(trim_leading_ascii)
         .filter(|path| !path.is_empty())
         .map(<[u8]>::to_vec);
     let dash = range.iter().position(|byte| *byte == b'-')?;
@@ -200,16 +200,11 @@ fn parse_hex(bytes: &[u8]) -> Option<u64> {
     u64::from_str_radix(std::str::from_utf8(bytes).ok()?, 16).ok()
 }
 
-fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+/// Strips the field padding before a maps pathname. Trailing whitespace is
+/// part of the pathname, so two paths that differ only there stay distinct.
+fn trim_leading_ascii(mut bytes: &[u8]) -> &[u8] {
     while let [first, rest @ ..] = bytes {
         if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let [rest @ .., last] = bytes {
-        if last.is_ascii_whitespace() {
             bytes = rest;
         } else {
             break;
@@ -281,10 +276,12 @@ pub fn module_and_offset(mappings: &[Mapping], addr: u64) -> Option<(String, u64
 
 /// The shortest unambiguous name for a mapping. Anonymous mappings have no
 /// name; a file basename shared by more than one module needs its full path.
+/// A path that is not UTF-8 has no symbolic form, so callers fall back to a
+/// raw address instead of inventing one with replacement characters.
 fn display_name_in(mappings: &[Mapping], mapping: &Mapping) -> Option<String> {
     let path = mapping.path.as_deref()?;
     if !path.starts_with(b"/") {
-        return Some(String::from_utf8_lossy(path).into_owned());
+        return std::str::from_utf8(path).ok().map(str::to_owned);
     }
     let base = basename(path);
     let mut first: Option<&[u8]> = None;
@@ -303,7 +300,7 @@ fn display_name_in(mappings: &[Mapping], mapping: &Mapping) -> Option<String> {
         }
     }
     let name = if shared { path } else { base };
-    Some(String::from_utf8_lossy(name).into_owned())
+    std::str::from_utf8(name).ok().map(str::to_owned)
 }
 
 pub fn format_module_offset(mappings: &[Mapping], addr: u64) -> String {
@@ -387,6 +384,17 @@ mod tests {
         assert_eq!(maps[2].perms.text(), "r-xp");
         assert_eq!(maps[2].offset, 0x2000);
         assert_eq!(maps[2].inode, 4242);
+    }
+
+    #[test]
+    fn trailing_whitespace_belongs_to_the_pathname() {
+        let maps = parse_maps(
+            "1000-2000 r--p 00000000 00:00 1 /tmp/game \n\
+             2000-3000 r--p 00000000 00:00 1 /tmp/game\n",
+        );
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[0].path.as_deref(), Some(&b"/tmp/game "[..]));
+        assert_eq!(maps[1].path.as_deref(), Some(&b"/tmp/game"[..]));
     }
 
     #[test]
@@ -496,6 +504,11 @@ mod tests {
         assert_eq!(maps.len(), 2);
         assert_eq!(maps[0].path.as_deref(), Some(&b"/tmp/\xff"[..]));
         assert_eq!(maps[1].path.as_deref(), Some(&b"/tmp/ok"[..]));
+        // Display-only labels stay lossy, but offsets fall back to hex rather
+        // than inventing a module name that the resolver cannot match.
+        assert!(maps[0].display_name().contains('\u{fffd}'));
+        assert_eq!(format_module_offset(&maps, 0x1010), "0x1010");
+        assert_eq!(format_module_offset(&maps, 0x2010), "ok+0x10");
     }
 
     #[test]
