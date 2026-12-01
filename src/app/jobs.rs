@@ -1,7 +1,7 @@
 //! Commands sent to scanmem, and what happens when each one finishes.
 
 use super::results::MAX_RESULTS;
-use super::{App, Level, Target};
+use super::{App, Level, Tab, Target};
 use crate::datatype::DataType;
 use crate::scanmem::{Parsed, parse_output};
 use std::time::Instant;
@@ -171,6 +171,13 @@ impl App {
         self.scan_range = None;
         self.candidates.clear();
         self.results.clear();
+        // A new address space invalidates every mapping and every label.
+        self.reset_code(self.target.as_ref().map(Target::process_ref));
+        // Only load maps eagerly when Code is already on screen; otherwise
+        // the first Code action does it.
+        if self.tab == Tab::Code {
+            self.ensure_code();
+        }
         self.refresh_live();
     }
 

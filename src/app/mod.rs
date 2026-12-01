@@ -3,6 +3,7 @@
 //! `jobs` talks to scanmem, `keys` and `prompt` turn key presses into actions,
 //! `results` and `saved` own the two tables, and `picker` is the process chooser.
 
+mod codetab;
 mod jobs;
 mod keys;
 mod picker;
@@ -15,7 +16,7 @@ mod scripttab;
 use crate::args::Args;
 use crate::datatype::DataType;
 use crate::freezer::Freezer;
-use crate::memio::MemIo;
+use crate::memio::{MemIo, ProcessRef};
 use crate::scanmem::{Backend, BackendEvent};
 use crate::scanner::Candidate;
 use crate::scripts::engine::{Engine, Label};
@@ -23,6 +24,7 @@ use crate::scripts::paths::ScriptsRoot;
 use crate::scripts::store::Scripts;
 use crate::stats::Stats;
 use anyhow::{Context, Result};
+use codetab::{CodeView, PointerJob, TraceJob, XrefJob};
 use jobs::Job;
 use picker::Picker;
 use rangescan::RangeJob;
@@ -34,16 +36,20 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+pub use codetab::{CodeFocus, Sidebar};
 pub use results::ResultRow;
 pub use saved::Saved;
 
 const LIVE_REFRESH: Duration = Duration::from_millis(250);
 const STATS_REFRESH: Duration = Duration::from_millis(1000);
+/// How often the Code tab re-reads `/proc/<pid>/maps`; modules load late.
+const MAPS_REFRESH: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Memory,
     Scripts,
+    Code,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +92,12 @@ pub enum InputKind {
     ImportScript,
     /// Create a script inside the scripts folder from a relative path.
     NewScript,
+    /// Go to a label, `module+0x…` offset, or hex address in the Code tab.
+    GotoCode,
+    /// Find instructions that encode a label or address.
+    FindRefs,
+    /// Find memory slots that hold a pointer to a label or address.
+    FindPointers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,22 +109,65 @@ pub enum Mode {
     Help,
 }
 
-/// The attached process, and the handle used to read and write its memory.
+/// The attached process, and the handles used to read and write its memory.
 pub struct Target {
     pub pid: u32,
     pub name: String,
+    /// Kernel start time, so workers can tell this process from a later one
+    /// that reuses the PID.
+    start_time: Option<u64>,
+    /// The writable handle used by saved values and scripts. It stays bound
+    /// to the image it was opened against: rebinding it after an exec would
+    /// let an old absolute address write into the new image.
     memory: Result<MemIo, String>,
+    /// Read handle for the Code panes. Unlike `memory`, this one is rebound
+    /// when the address space changes, so browsing never reads a stale image.
+    code_memory: Result<MemIo, String>,
+}
+
+fn open_target_memory(pid: u32, start_time: Option<u64>) -> Result<MemIo, String> {
+    MemIo::open_checked(pid, start_time).map_err(|e| format!("cannot open /proc/{pid}/mem: {e}"))
 }
 
 impl Target {
     pub fn attach(pid: u32, name: String) -> Target {
-        let memory = MemIo::open(pid).map_err(|e| format!("cannot open /proc/{pid}/mem: {e}"));
-        Target { pid, name, memory }
+        // Capture the identity before opening the handle: if the PID changes
+        // hands in between, the check inside `open_checked` rejects it.
+        let start_time = crate::memio::process_start_time(pid).ok();
+        let memory = open_target_memory(pid, start_time);
+        let code_memory = open_target_memory(pid, start_time);
+        Target {
+            pid,
+            name,
+            start_time,
+            memory,
+            code_memory,
+        }
+    }
+
+    /// Rebinds the Code read handle after the address space changed, or after
+    /// an earlier open failed. Retrying on a later refresh matters because a
+    /// transient permission or startup failure should not park Code forever.
+    pub fn refresh_code_memory(&mut self) {
+        self.code_memory = open_target_memory(self.pid, self.start_time);
+    }
+
+    /// The identity a worker must re-check when it opens its own handle.
+    pub fn process_ref(&self) -> ProcessRef {
+        ProcessRef {
+            pid: self.pid,
+            start_time: self.start_time,
+        }
     }
 
     /// The memory handle, or the reason there isn't one.
     pub fn memory(&self) -> Result<&MemIo, &str> {
         self.memory.as_ref().map_err(String::as_str)
+    }
+
+    /// The Code tab's read handle, or the reason there isn't one.
+    pub fn code_memory(&self) -> Result<&MemIo, &str> {
+        self.code_memory.as_ref().map_err(String::as_str)
     }
 }
 
@@ -123,6 +178,12 @@ pub struct App {
     pub job: Option<Job>,
     /// The range scan running on its own thread, if any.
     pub range_job: Option<RangeJob>,
+    /// The reference scan running on its own thread, if any.
+    pub xref_job: Option<XrefJob>,
+    /// The pointer scan running on its own thread, if any.
+    pub pointer_job: Option<PointerJob>,
+    /// The Analyze/trace running on its own thread, if any.
+    pub trace_job: Option<TraceJob>,
 
     pub freezer: Freezer,
     pub stats: Stats,
@@ -139,6 +200,7 @@ pub struct App {
 
     pub tab: Tab,
     pub scripts: Scripts,
+    pub code: CodeView,
     /// The Lua thread; UI talks to it through commands and events only.
     engine: Engine,
     /// Set when the event loop should hand the terminal to `$EDITOR`.
@@ -146,6 +208,8 @@ pub struct App {
 
     pub focus: Focus,
     pub mode: Mode,
+    /// First line shown in the help popup.
+    pub help_scroll: u16,
     pub input: String,
     pub status: Status,
     pub should_quit: bool,
@@ -153,13 +217,15 @@ pub struct App {
     redraw: bool,
     last_live: Instant,
     last_stats: Instant,
+    last_maps: Instant,
 }
 
 impl App {
     pub fn start(args: &Args) -> Result<App> {
         let (backend, events) = Backend::spawn(&args.scanmem).context("starting scanmem")?;
-        let freezer = Freezer::start(args.freeze_interval());
-        let engine = Engine::start(args.lua_full);
+        let interval = args.freeze_interval();
+        let freezer = Freezer::start(interval);
+        let engine = Engine::start(args.lua_full, interval);
         let mut scripts = Scripts::new(ScriptsRoot::from_arg(args.scripts_dir.as_deref()));
         let startup = scripts.load_startup();
         let mut app = App::new(backend, events, freezer, engine, scripts, args.scan_type);
@@ -179,9 +245,13 @@ impl App {
     pub fn tick(&mut self) {
         self.drain_backend_events();
         self.drain_range_job();
+        self.drain_xref_job();
+        self.drain_pointer_job();
+        self.drain_trace_job();
         self.drain_script_events();
         self.refresh_live_values_if_due();
         self.refresh_stats_if_due();
+        self.refresh_code_maps_if_due();
         self.keep_spinner_turning();
     }
 
@@ -195,7 +265,11 @@ impl App {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.job.is_some() || self.range_job.is_some()
+        self.job.is_some()
+            || self.range_job.is_some()
+            || self.xref_job.is_some()
+            || self.pointer_job.is_some()
+            || self.trace_job.is_some()
     }
 
     fn new(
@@ -212,6 +286,9 @@ impl App {
             backend_dead: false,
             job: None,
             range_job: None,
+            xref_job: None,
+            pointer_job: None,
+            trace_job: None,
             freezer,
             stats: Stats::new(),
             target: None,
@@ -223,10 +300,12 @@ impl App {
             picker: Picker::empty(),
             tab: Tab::Memory,
             scripts,
+            code: CodeView::new(),
             engine,
             editor_request: None,
             focus: Focus::Results,
             mode: Mode::Normal,
+            help_scroll: 0,
             input: String::new(),
             status: Status {
                 text: "Starting scanmem…".into(),
@@ -236,6 +315,7 @@ impl App {
             redraw: true,
             last_live: Instant::now(),
             last_stats: Instant::now(),
+            last_maps: Instant::now(),
         }
     }
 
@@ -281,6 +361,7 @@ impl App {
     fn on_backend_exited(&mut self, last_lines: &[String]) {
         self.backend_dead = true;
         self.job = None;
+        self.reset_code(None);
         // The session is over as far as scanning goes: scripts stop with it.
         self.disable_all_scripts();
         self.engine.set_memory(None);
@@ -299,6 +380,20 @@ impl App {
         let memory = self.target.as_ref().and_then(|target| target.memory().ok());
         let changed = self.saved.refresh_live(memory) | self.results.refresh_live(memory);
         self.redraw |= changed;
+        self.refresh_code_notes();
+    }
+
+    /// Re-reads the Code tab's maps while it is on screen, so modules loaded
+    /// after attach (Wine DLLs, dlopen, JIT) show up without reattaching.
+    fn refresh_code_maps_if_due(&mut self) {
+        if self.tab != Tab::Code || self.code.pid.is_none() {
+            return;
+        }
+        if self.last_maps.elapsed() < MAPS_REFRESH {
+            return;
+        }
+        self.last_maps = Instant::now();
+        self.refresh_code_maps();
     }
 
     fn refresh_stats_if_due(&mut self) {
