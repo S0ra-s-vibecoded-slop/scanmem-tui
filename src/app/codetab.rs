@@ -10,7 +10,7 @@ use crate::code::{
     TracePhase, TraceReport, Window,
 };
 use crate::maps::{self, Mapping, OffsetBase};
-use crate::memio::ProcessRef;
+use crate::memio::{MemIo, ProcessRef};
 use crate::scanner::ScanControl;
 use ratatui::widgets::ListState;
 use std::collections::{HashMap, VecDeque};
@@ -141,17 +141,34 @@ impl<K: Eq + Hash + Copy, V> Recent<K, V> {
     }
 }
 
-/// A report put aside when a destination was opened. `history_len` is the
-/// jump-history depth at that point: `u` walks back any later jumps first and
-/// restores the report once it reaches this depth.
+/// Which pane a jump left, so `u` can return to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpPane {
+    Code,
+    Data,
+}
+
+/// One `u` return point: the address and pane that were showing before a jump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Jump {
+    pub addr: u64,
+    pub pane: JumpPane,
+}
+
+/// A report put aside when a destination was opened. `later_jumps` counts
+/// jumps recorded since then, independent of history eviction: `u` walks
+/// those back first and restores the report once none are left.
 pub struct SuspendedTrace {
     pub report: TraceReport,
-    pub history_len: usize,
+    pub later_jumps: usize,
 }
 
 /// Everything the Code tab shows. Reset whenever the target changes.
 pub struct CodeView {
     pub pid: Option<u32>,
+    /// The attached instance, so a refresh never reads maps for a PID that
+    /// has since been reused by another process.
+    process: Option<ProcessRef>,
     /// Every mapping, so module names and offsets stay available.
     pub mappings: Vec<Mapping>,
     /// Bumped whenever `mappings` is replaced; in-flight and cached scans
@@ -187,8 +204,8 @@ pub struct CodeView {
     /// Bounds of the mapping the current window was decoded from.
     pub view_lo: u64,
     pub view_hi: u64,
-    /// Addresses of instructions jumped from, so `u` can retrace a jump.
-    pub history: Vec<u64>,
+    /// Pane and address jumped from, so `u` can retrace a jump.
+    pub history: Vec<Jump>,
     /// Finished scans per `(pid, revision, range)`, so reopening is instant
     /// only while the maps still match the ones the scan saw.
     ref_cache: Recent<(u32, u64, AddrRange), Vec<Reference>>,
@@ -216,6 +233,7 @@ impl CodeView {
     pub fn new() -> CodeView {
         CodeView {
             pid: None,
+            process: None,
             mappings: Vec::new(),
             map_revision: 0,
             selected_mapping: 0,
@@ -256,12 +274,11 @@ impl CodeView {
     }
 
     /// Forgets the old process's addresses and loads the new one's maps.
-    pub fn reset(&mut self, pid: Option<u32>) {
-        self.pid = pid;
+    pub fn reset(&mut self, process: Option<ProcessRef>) {
+        self.pid = process.map(|process| process.pid);
+        self.process = process;
         self.map_revision = self.map_revision.wrapping_add(1);
-        self.mappings = pid
-            .and_then(|pid| maps::read_maps(pid).ok())
-            .unwrap_or_default();
+        self.mappings = process.and_then(read_process_maps).unwrap_or_default();
         self.selected_mapping = 0;
         self.sidebar = Sidebar::Mappings;
         self.refs.clear();
@@ -299,10 +316,10 @@ impl CodeView {
     /// Re-reads the maps and keeps the sidebar selection on the same region.
     /// Returns whether anything changed; a failed read leaves the old maps.
     pub fn refresh_maps(&mut self) -> bool {
-        let Some(pid) = self.pid else {
+        let Some(process) = self.process else {
             return false;
         };
-        let Ok(mappings) = maps::read_maps(pid) else {
+        let Some(mappings) = read_process_maps(process) else {
             return false;
         };
         if mappings == self.mappings {
@@ -622,7 +639,7 @@ enum TraceOutcome {
 
 impl App {
     /// Keeps the Code tab's maps in step with the target.
-    pub(super) fn reset_code(&mut self, pid: Option<u32>) {
+    pub(super) fn reset_code(&mut self, process: Option<ProcessRef>) {
         if let Some(job) = self.xref_job.take() {
             job.control.cancel();
         }
@@ -632,7 +649,7 @@ impl App {
         if let Some(job) = self.trace_job.take() {
             job.control.cancel();
         }
-        self.code.reset(pid);
+        self.code.reset(process);
         self.last_maps = Instant::now();
     }
 
@@ -647,11 +664,11 @@ impl App {
             }
             return;
         }
-        let pid = self.target.as_ref().map(|target| target.pid);
-        if self.code.pid != pid {
-            return self.reset_code(pid);
+        let process = self.target.as_ref().map(Target::process_ref);
+        if self.code.process != process {
+            return self.reset_code(process);
         }
-        if self.code.mappings.is_empty() && pid.is_some() {
+        if self.code.mappings.is_empty() && process.is_some() {
             self.code.reload_maps();
         }
     }
@@ -918,8 +935,41 @@ impl App {
         if let Some(report) = self.code.trace.take() {
             self.code.trace_suspended = Some(SuspendedTrace {
                 report,
-                history_len: self.code.history.len(),
+                later_jumps: 0,
             });
+        }
+    }
+
+    /// The pane and address `u` should restore after a jump from here.
+    fn history_point(&self) -> Option<Jump> {
+        if let Some(data) = &self.code.data {
+            return Some(Jump {
+                addr: data.cursor,
+                pane: JumpPane::Data,
+            });
+        }
+        self.code
+            .lines
+            .get(self.code.cursor)
+            .map(|line| line.addr)
+            .or(self.code.anchor)
+            .map(|addr| Jump {
+                addr,
+                pane: JumpPane::Code,
+            })
+    }
+
+    /// Reopens a history entry in the pane it came from.
+    fn restore_history(&mut self, point: Jump) {
+        match point.pane {
+            JumpPane::Code => {
+                self.jump_code(point.addr, false);
+            }
+            // A hex address may also be executable: restore the pane, not
+            // just the address, so the next `u` can reach the trace report.
+            JumpPane::Data => {
+                self.show_data(point.addr);
+            }
         }
     }
 
@@ -966,12 +1016,8 @@ impl App {
             .iter()
             .position(|line| line.addr == addr)
             .unwrap_or(0);
-        let here = self
-            .code
-            .lines
-            .get(self.code.cursor)
-            .map(|line| line.addr)
-            .or(self.code.anchor);
+        let here = self.history_point();
+        let mut pushed = false;
         if remember
             && let Some(here) = here
             && self.code.history.last() != Some(&here)
@@ -980,6 +1026,10 @@ impl App {
                 self.code.history.remove(0);
             }
             self.code.history.push(here);
+            pushed = true;
+        }
+        if pushed && let Some(suspended) = &mut self.code.trace_suspended {
+            suspended.later_jumps += 1;
         }
         self.code
             .set_window(window, cursor, mapping.start, mapping.end);
@@ -1013,19 +1063,7 @@ impl App {
     }
 
     fn resolve_code_target(&self, text: &str) -> Result<(u64, Option<OffsetBase>), String> {
-        let saved = &self.saved;
-        if let Ok(resolved) = crate::address::resolve_expression(text, |name| {
-            saved.labelled(name).map(|addr| (addr, None))
-        }) {
-            return Ok((resolved.addr, None));
-        }
-        if let Some((addr, base)) = maps::resolve_module_offset_with_base(&self.code.mappings, text)
-        {
-            return Ok((addr, Some(base)));
-        }
-        Err(format!(
-            "`{text}` is not a saved label, module+0x… offset, or hex address"
-        ))
+        resolve_code_target_in(&self.code.mappings, |name| self.saved.labelled(name), text)
     }
 
     fn resolve_code_address(&self, text: &str) -> Result<u64, String> {
@@ -1667,13 +1705,18 @@ impl App {
 
     /// `u`: undo a jump, close the hex view, leave a list, or return focus.
     pub(super) fn code_back(&mut self) {
-        if let Some(suspended) = &self.code.trace_suspended {
+        if let Some(later) = self.code.trace_suspended.as_ref().map(|s| s.later_jumps) {
             // Later jumps after opening a path stack on top of the report.
             // Walk those back first; restoring on the first `u` would skip
-            // them and leave stale history behind.
-            if self.code.history.len() > suspended.history_len {
-                if let Some(addr) = self.code.history.pop() {
-                    self.jump_code(addr, false);
+            // them. The counter survives history eviction, unlike a position.
+            if later > 0 {
+                if let Some(point) = self.code.history.pop() {
+                    if let Some(suspended) = &mut self.code.trace_suspended {
+                        suspended.later_jumps -= 1;
+                    }
+                    self.restore_history(point);
+                } else if let Some(suspended) = &mut self.code.trace_suspended {
+                    suspended.later_jumps = 0;
                 }
                 return;
             }
@@ -1699,10 +1742,10 @@ impl App {
             self.say(Level::Info, "Back to the disassembly.");
             return;
         }
-        if let Some(addr) = self.code.history.pop() {
-            // jump_code selects the instruction by address, which survives a
-            // rebuilt window that starts on a different row.
-            self.jump_code(addr, false);
+        if let Some(point) = self.code.history.pop() {
+            // The address survives a rebuilt window that starts on a
+            // different row; the pane decides whether to decode or hex-dump.
+            self.restore_history(point);
             return;
         }
         match self.code.sidebar {
@@ -2034,6 +2077,40 @@ fn what(range: AddrRange, label: Option<String>) -> String {
     label.map_or_else(|| range.to_string(), |label| format!("`{label}` ({range})"))
 }
 
+/// Opens a worker's memory handle, then confirms the address space still
+/// matches the snapshot the job was started from. The start-time check alone
+/// catches PID reuse, not mappings that changed under the same process.
+fn open_scan_handle(process: ProcessRef, mappings: &[Mapping]) -> Result<MemIo, String> {
+    let memory = process.open().map_err(|reason| {
+        format!(
+            "cannot open /proc/{}/mem: {reason} (try running as root)",
+            process.pid
+        )
+    })?;
+    match maps::read_maps(process.pid) {
+        Ok(current) if current.as_slice() == mappings => Ok(memory),
+        Ok(_) => Err(format!(
+            "the mappings of process {} changed; run the scan again",
+            process.pid
+        )),
+        Err(reason) => Err(format!(
+            "cannot re-read /proc/{}/maps: {reason}",
+            process.pid
+        )),
+    }
+}
+
+/// Reads a process's maps only while it is still the instance we attached to.
+/// `None` means the PID is gone, reused, or its identity was never known.
+fn read_process_maps(process: ProcessRef) -> Option<Vec<Mapping>> {
+    let expected = process.start_time?;
+    let mappings = maps::read_maps(process.pid).ok()?;
+    // Re-check after reading: if the PID changed hands in between, these maps
+    // belong to a different process and must not be published under the old
+    // attachment.
+    (crate::memio::process_start_time(process.pid).ok()? == expected).then_some(mappings)
+}
+
 /// The scan thread's body: opens its own memory handle, scans, reports back.
 fn run_xref(
     process: ProcessRef,
@@ -2042,12 +2119,9 @@ fn run_xref(
     control: &ScanControl,
     tx: &Sender<XrefOutcome>,
 ) {
-    let outcome = match process.open() {
+    let outcome = match open_scan_handle(process, mappings) {
         Ok(memory) => XrefOutcome::Done(code::scan(&memory, mappings, range, control)),
-        Err(reason) => XrefOutcome::Failed(format!(
-            "cannot open /proc/{}/mem: {reason} (try running as root)",
-            process.pid
-        )),
+        Err(reason) => XrefOutcome::Failed(reason),
     };
     let _ = tx.send(outcome);
 }
@@ -2060,12 +2134,9 @@ fn run_pointers(
     control: &ScanControl,
     tx: &Sender<PointerOutcome>,
 ) {
-    let outcome = match process.open() {
+    let outcome = match open_scan_handle(process, mappings) {
         Ok(memory) => PointerOutcome::Done(code::scan_pointers(&memory, mappings, target, control)),
-        Err(reason) => PointerOutcome::Failed(format!(
-            "cannot open /proc/{}/mem: {reason} (try running as root)",
-            process.pid
-        )),
+        Err(reason) => PointerOutcome::Failed(reason),
     };
     let _ = tx.send(outcome);
 }
@@ -2081,7 +2152,7 @@ fn run_trace(
     tx: &Sender<TraceOutcome>,
 ) {
     let options = TraceOptions::default();
-    let outcome = match process.open() {
+    let outcome = match open_scan_handle(process, mappings) {
         Ok(memory) => {
             let report = code::trace_with_progress(
                 &memory,
@@ -2094,17 +2165,92 @@ fn run_trace(
             );
             TraceOutcome::Done(Box::new(report))
         }
-        Err(reason) => TraceOutcome::Failed(format!(
-            "cannot open /proc/{}/mem: {reason} (try running as root)",
-            process.pid
-        )),
+        Err(reason) => TraceOutcome::Failed(reason),
     };
     let _ = tx.send(outcome);
+}
+
+/// Resolves a Go To expression. Saved labels and hex arithmetic keep their
+/// existing meaning; a mapped module is tried before the hex fallback so a
+/// module whose name looks like hex is not mistaken for arithmetic.
+fn resolve_code_target_in(
+    mappings: &[Mapping],
+    lookup: impl Fn(&str) -> Option<u64>,
+    text: &str,
+) -> Result<(u64, Option<OffsetBase>), String> {
+    let base = text.split(['+', '-']).next().unwrap_or(text);
+    let labelled = lookup(base).is_some();
+    if labelled
+        && let Ok(resolved) =
+            crate::address::resolve_expression(text, |name| lookup(name).map(|addr| (addr, None)))
+    {
+        return Ok((resolved.addr, None));
+    }
+    if let Some((addr, base)) = maps::resolve_module_offset_with_base(mappings, text) {
+        return Ok((addr, Some(base)));
+    }
+    if let Ok(resolved) =
+        crate::address::resolve_expression(text, |name| lookup(name).map(|addr| (addr, None)))
+    {
+        return Ok((resolved.addr, None));
+    }
+    Err(format!(
+        "`{text}` is not a saved label, module+0x… offset, or hex address"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_are_not_read_for_a_reused_or_unknown_pid() {
+        let pid = std::process::id();
+        let Ok(start_time) = crate::memio::process_start_time(pid) else {
+            return; // no /proc in this environment; nothing to prove
+        };
+        assert!(
+            read_process_maps(ProcessRef {
+                pid,
+                start_time: Some(start_time),
+            })
+            .is_some()
+        );
+        assert!(
+            read_process_maps(ProcessRef {
+                pid,
+                start_time: Some(start_time + 1),
+            })
+            .is_none(),
+            "a different instance must not publish its maps"
+        );
+        assert!(
+            read_process_maps(ProcessRef {
+                pid,
+                start_time: None,
+            })
+            .is_none(),
+            "an unknown identity must not publish maps"
+        );
+    }
+
+    #[test]
+    fn goto_resolves_modules_before_hex_arithmetic() {
+        let maps = crate::maps::parse_maps("2000-3000 r-xp 00000000 00:00 1 /tmp/abc\n");
+        let lookup = |name: &str| (name == "health").then_some(0x1_4090_2b8a);
+        assert_eq!(
+            resolve_code_target_in(&maps, lookup, "abc+0x10"),
+            Ok((0x2010, Some(OffsetBase::LowestMapping)))
+        );
+        assert_eq!(
+            resolve_code_target_in(&maps, lookup, "health+0x10"),
+            Ok((0x1_4090_2b9a, None))
+        );
+        assert_eq!(
+            resolve_code_target_in(&maps, lookup, "0x140902b8a-0x1140"),
+            Ok((0x1_4090_1a4a, None))
+        );
+    }
 
     #[test]
     fn analyze_routes_code_and_data_by_permission() {
@@ -2196,7 +2342,10 @@ mod tests {
 
         view.remember_pointers(0x1000, Vec::new());
         view.remember_refs(range, Vec::new());
-        view.reset(Some(1));
+        view.reset(Some(ProcessRef {
+            pid: 1,
+            start_time: None,
+        }));
         assert!(view.cached_refs(range).is_none());
         assert!(view.cached_pointers(0x1000).is_none());
     }
@@ -2248,7 +2397,11 @@ mod tests {
     #[test]
     fn refreshing_maps_keeps_the_selection_on_the_same_region() {
         let mut view = CodeView::new();
-        view.reset(Some(std::process::id()));
+        let pid = std::process::id();
+        view.reset(Some(ProcessRef {
+            pid,
+            start_time: crate::memio::process_start_time(pid).ok(),
+        }));
         if view.executable_count() == 0 {
             return; // no /proc in this environment; nothing to prove
         }

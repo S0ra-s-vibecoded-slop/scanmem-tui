@@ -172,7 +172,7 @@ impl App {
         self.candidates.clear();
         self.results.clear();
         // A new address space invalidates every mapping and every label.
-        self.reset_code(Some(pid));
+        self.reset_code(self.target.as_ref().map(Target::process_ref));
         self.refresh_live();
     }
 

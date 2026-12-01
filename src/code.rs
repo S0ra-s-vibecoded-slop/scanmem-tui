@@ -701,6 +701,16 @@ pub fn scan(
     targets: AddrRange,
     control: &ScanControl,
 ) -> Vec<Reference> {
+    scan_detailed(reader, mappings, targets, control).0
+}
+
+/// [`scan`], also reporting whether any cap dropped a matching reference.
+fn scan_detailed(
+    reader: &dyn ReadBytes,
+    mappings: &[Mapping],
+    targets: AddrRange,
+    control: &ScanControl,
+) -> (Vec<Reference>, bool) {
     scan_targets(
         reader,
         mappings,
@@ -708,7 +718,6 @@ pub fn scan(
         RefCap::Display,
         control,
     )
-    .0
 }
 
 /// Root annotations: keep the best reference per requested slot before the
@@ -749,21 +758,30 @@ fn scan_targets(
         .collect();
     let total = executable.iter().map(|mapping| mapping.len()).sum();
     control.set_total(total);
-    let per_mapping: Vec<Vec<Reference>> = executable
+    let per_mapping: Vec<(Vec<Reference>, bool)> = executable
         .par_iter()
         .map(|mapping| {
             if control.cancelled() {
-                Vec::new()
+                (Vec::new(), false)
             } else {
                 scan_mapping(reader, mapping, targets, cap, control)
             }
         })
         .collect();
+    // A mapping-level cap can hide matches even when the merged list would
+    // not exceed the global cap, so both losses count as truncation.
+    let mut dropped = per_mapping.iter().any(|(_, dropped)| *dropped);
     let mut found: Vec<Reference> = match cap {
-        RefCap::Display => per_mapping.into_iter().flatten().collect(),
+        RefCap::Display => per_mapping
+            .into_iter()
+            .flat_map(|(references, _)| references)
+            .collect(),
         RefCap::BestPerTarget => {
             let mut best: HashMap<u64, Reference> = HashMap::new();
-            for reference in per_mapping.into_iter().flatten() {
+            for reference in per_mapping
+                .into_iter()
+                .flat_map(|(references, _)| references)
+            {
                 match best.entry(reference.target) {
                     Entry::Vacant(entry) => {
                         entry.insert(reference);
@@ -785,7 +803,6 @@ fn scan_targets(
     } else {
         found.dedup_by(|left, right| left.addr == right.addr && left.target == right.target);
     }
-    let mut dropped = false;
     if found.len() > XREF_MAX_RESULTS {
         found.truncate(XREF_MAX_RESULTS);
         dropped = true;
@@ -993,14 +1010,17 @@ pub fn trace_with_progress(
     let started = Instant::now();
     progress(TracePhase::Refs);
     let target_kind = crate::maps::mapping_at(mappings, target).map(crate::maps::region_kind);
-    let refs = scan(reader, mappings, AddrRange::one(target), control);
+    let (refs, refs_dropped) = scan_detailed(reader, mappings, AddrRange::one(target), control);
 
     let mut incoming: HashMap<u64, Vec<Hop>> = HashMap::new();
     let mut roots: Vec<Hop> = Vec::new();
     let mut visited: HashSet<u64> = HashSet::new();
     visited.insert(target);
     let mut frontier = vec![target];
-    let mut stats = TraceStats::default();
+    let mut stats = TraceStats {
+        truncated: refs_dropped,
+        ..TraceStats::default()
+    };
     let mut levels = 0_usize;
 
     for depth in 0..options.max_depth {
@@ -1203,15 +1223,17 @@ fn walk_paths(
     }
 }
 
+/// Returns the references and whether this mapping's own cap dropped a match.
 fn scan_mapping(
     reader: &dyn ReadBytes,
     mapping: &Mapping,
     targets: TargetSet<'_>,
     cap: RefCap,
     control: &ScanControl,
-) -> Vec<Reference> {
+) -> (Vec<Reference>, bool) {
     let mut found = Vec::new();
     let mut best: HashMap<u64, Reference> = HashMap::new();
+    let mut dropped = false;
     let mut formatter = intel_formatter();
     let mut info_factory = InstructionInfoFactory::new();
     let mut chunk = vec![0_u8; SCAN_CHUNK];
@@ -1245,7 +1267,7 @@ fn scan_mapping(
                 break; // leave the tail for the next chunk
             }
             if control.cancelled() {
-                return finish_scan(cap, found, best);
+                return finish_scan(cap, found, best, dropped);
             }
             let instr = decoder.decode();
             let readable = mask
@@ -1254,33 +1276,46 @@ fn scan_mapping(
             if !readable {
                 continue;
             }
-            let Some((target, kind, memory_op)) = targets.target_of(&instr) else {
-                continue;
+            // A display scan shows one row per instruction, so the first
+            // matching operand is enough. Root annotations need every match:
+            // one instruction can reference two different requested slots.
+            let matched: Vec<_> = match cap {
+                RefCap::Display => targets.target_of(&instr).into_iter().collect(),
+                RefCap::BestPerTarget => targets.targets_of(&instr),
             };
-            let loads =
-                memory_op.is_some_and(|index| operand_reads(info_factory.info(&instr), index));
-            let keep = match cap {
-                RefCap::Display => found.len() < XREF_MAX_RESULTS,
-                RefCap::BestPerTarget => best
-                    .get(&target)
-                    .is_none_or(|existing| !existing.loads && loads),
-            };
-            if !keep {
+            if matched.is_empty() {
                 continue;
             }
-            let mut text = String::new();
-            formatter.format(&instr, &mut text);
-            let reference = Reference {
-                addr: instr.ip(),
-                target,
-                text,
-                kind,
-                loads,
-            };
-            match cap {
-                RefCap::Display => found.push(reference),
-                RefCap::BestPerTarget => {
-                    best.insert(target, reference);
+            let info = info_factory.info(&instr);
+            for (target, kind, memory_op) in matched {
+                let loads = memory_op.is_some_and(|index| operand_reads(info, index));
+                let keep = match cap {
+                    RefCap::Display => {
+                        let room = found.len() < XREF_MAX_RESULTS;
+                        dropped |= !room;
+                        room
+                    }
+                    RefCap::BestPerTarget => best
+                        .get(&target)
+                        .is_none_or(|existing| !existing.loads && loads),
+                };
+                if !keep {
+                    continue;
+                }
+                let mut text = String::new();
+                formatter.format(&instr, &mut text);
+                let reference = Reference {
+                    addr: instr.ip(),
+                    target,
+                    text,
+                    kind,
+                    loads,
+                };
+                match cap {
+                    RefCap::Display => found.push(reference),
+                    RefCap::BestPerTarget => {
+                        best.insert(target, reference);
+                    }
                 }
             }
         }
@@ -1293,7 +1328,7 @@ fn scan_mapping(
         carry_addr = next;
         addr = addr.saturating_add(u64::try_from(len).unwrap_or(0));
     }
-    finish_scan(cap, found, best)
+    finish_scan(cap, found, best, dropped)
 }
 
 /// The mapping's collected references, in the shape its cap selected.
@@ -1301,11 +1336,13 @@ fn finish_scan(
     cap: RefCap,
     found: Vec<Reference>,
     best: HashMap<u64, Reference>,
-) -> Vec<Reference> {
-    match cap {
+    dropped: bool,
+) -> (Vec<Reference>, bool) {
+    let references = match cap {
         RefCap::Display => found,
         RefCap::BestPerTarget => best.into_values().collect(),
-    }
+    };
+    (references, dropped)
 }
 
 /// Pointer slots in one mapping. Like the xref scan, the last seven bytes
@@ -1446,8 +1483,18 @@ impl TargetSet<'_> {
         }
     }
 
+    /// The first operand that matches, for one display row per instruction.
     fn target_of(self, instr: &Instruction) -> Option<(u64, RefKind, Option<u32>)> {
         reference_targets(instr).find(|(value, _, _)| self.contains(*value))
+    }
+
+    /// Every operand that matches. A single instruction can name more than
+    /// one requested address (e.g. a store and its immediate), and each one
+    /// needs its own reference when annotating roots.
+    fn targets_of(self, instr: &Instruction) -> Vec<(u64, RefKind, Option<u32>)> {
+        reference_targets(instr)
+            .filter(|(value, _, _)| self.contains(*value))
+            .collect()
     }
 }
 
@@ -1461,13 +1508,20 @@ impl TargetSet<'_> {
 fn reference_targets(
     instr: &Instruction,
 ) -> impl Iterator<Item = (u64, RefKind, Option<u32>)> + '_ {
-    let rip = instr.is_ip_rel_memory_operand().then(|| {
+    // FS/GS addresses are relative to a segment base this scan cannot know,
+    // so their displacement is not an exact slot. Other segment prefixes are
+    // ignored in 64-bit mode. Immediates and branches are unaffected.
+    let segmented = matches!(instr.segment_prefix(), Register::FS | Register::GS);
+    let rip = (instr.is_ip_rel_memory_operand() && !segmented).then(|| {
         let index = (0..instr.op_count()).find(|&index| instr.op_kind(index) == OpKind::Memory);
         (instr.ip_rel_memory_address(), RefKind::RipRelative, index)
     });
     rip.into_iter()
         .chain((0..instr.op_count()).filter_map(move |index| {
             let kind = instr.op_kind(index);
+            if segmented && kind == OpKind::Memory {
+                return None;
+            }
             operand_target(instr, kind).map(|(target, ref_kind)| {
                 let memory = (ref_kind == RefKind::Absolute).then_some(index);
                 (target, ref_kind, memory)
@@ -1618,6 +1672,11 @@ mod tests {
         }
     }
 
+    fn decode(bytes: &[u8]) -> Instruction {
+        let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
+        decoder.decode()
+    }
+
     /// A writable region with an explicit maps path (`[heap]`, `[stack]`, …).
     fn region_mapping(start: u64, len: u64, path: &str) -> Mapping {
         Mapping {
@@ -1699,6 +1758,88 @@ mod tests {
             region_mapping(0x40_0000, 0x1000, "/tmp/game"),
         ];
         (mem, maps)
+    }
+
+    #[test]
+    fn segment_relative_operands_are_not_exact_slots() {
+        // mov rax, fs:[0x2000]
+        let fs_abs = decode(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00]);
+        assert_eq!(fs_abs.segment_prefix(), Register::FS);
+        assert!(reference_targets(&fs_abs).next().is_none());
+
+        // mov rax, gs:[rip+0x1000]
+        let gs_rip = decode(&[0x65, 0x48, 0x8b, 0x05, 0x00, 0x10, 0x00, 0x00]);
+        assert_eq!(gs_rip.segment_prefix(), Register::GS);
+        assert!(reference_targets(&gs_rip).next().is_none());
+
+        // A segment prefix must not hide an independent immediate.
+        let imm = decode(&[0x64, 0x48, 0xc7, 0xc0, 0x00, 0x20, 0x00, 0x00]);
+        assert_eq!(
+            reference_targets(&imm).collect::<Vec<_>>(),
+            vec![(0x2000, RefKind::Immediate, None)]
+        );
+    }
+
+    #[test]
+    fn a_store_annotates_both_its_slot_and_its_immediate() {
+        // mov qword ptr [0x2000], 0x1000
+        let bytes = [
+            0x48, 0xc7, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+        ];
+        let code = Bytes::at(0x1000, &bytes);
+        let map = mapping(0x1000, u64::try_from(bytes.len()).unwrap_or(0));
+        let mut targets = HashSet::new();
+        targets.insert(0x2000);
+        targets.insert(0x1000);
+        let (refs, dropped) = scan_refs_best(
+            &code,
+            std::slice::from_ref(&map),
+            &targets,
+            &ScanControl::new(),
+        );
+        assert!(!dropped);
+        let mut found: Vec<u64> = refs.iter().map(|reference| reference.target).collect();
+        found.sort_unstable();
+        assert_eq!(found, vec![0x1000, 0x2000]);
+
+        // The display scan still keeps one row per instruction.
+        let display = scan(
+            &code,
+            std::slice::from_ref(&map),
+            AddrRange::span(0x1000, 0x2000),
+            &ScanControl::new(),
+        );
+        assert_eq!(display.len(), 1);
+    }
+
+    #[test]
+    fn a_mapping_level_cap_counts_as_truncation() {
+        let make = |count: usize| {
+            let mut bytes = Vec::new();
+            for _ in 0..count {
+                bytes.extend_from_slice(&[0x48, 0xb8, 0x00, 0x10, 0, 0, 0, 0, 0, 0]);
+            }
+            Bytes::at(0x1000, &bytes)
+        };
+        let scan_one = |code: &Bytes, len: u64| {
+            scan_detailed(
+                code,
+                &[mapping(0x1000, len)],
+                AddrRange::one(0x1000),
+                &ScanControl::new(),
+            )
+        };
+        let exact = make(XREF_MAX_RESULTS);
+        let exact_len = u64::try_from(XREF_MAX_RESULTS * 10).unwrap_or(0);
+        let (refs, dropped) = scan_one(&exact, exact_len);
+        assert_eq!(refs.len(), XREF_MAX_RESULTS);
+        assert!(!dropped, "an exact-cap result is not partial");
+
+        let over = make(XREF_MAX_RESULTS + 1);
+        let over_len = u64::try_from((XREF_MAX_RESULTS + 1) * 10).unwrap_or(0);
+        let (refs, dropped) = scan_one(&over, over_len);
+        assert_eq!(refs.len(), XREF_MAX_RESULTS);
+        assert!(dropped, "a dropped mapping-level match is truncation");
     }
 
     #[test]

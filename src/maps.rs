@@ -299,7 +299,11 @@ fn display_name_in(mappings: &[Mapping], mapping: &Mapping) -> Option<String> {
             Some(_) => {}
         }
     }
-    let name = if shared { path } else { base };
+    // A basename that starts with whitespace would lose that prefix when the
+    // Go To input is trimmed, so show the full path: it starts with `/` and
+    // survives trimming intact.
+    let leading_space = base.first().is_some_and(u8::is_ascii_whitespace);
+    let name = if shared || leading_space { path } else { base };
     std::str::from_utf8(name).ok().map(str::to_owned)
 }
 
@@ -482,6 +486,21 @@ mod tests {
         assert_eq!(
             format_module_offset(&maps, 0x7f32_efd9_0010),
             "My Game.exe+0x10"
+        );
+    }
+
+    #[test]
+    fn a_basename_beginning_with_space_is_shown_as_a_full_path() {
+        let maps = parse_maps("1000-2000 r-xp 00000000 00:00 1 /tmp/ spaced name\n");
+        assert_eq!(
+            format_module_offset(&maps, 0x1010),
+            "/tmp/ spaced name+0x10"
+        );
+        // The displayed form round-trips through Go To: trimming only touches
+        // the ends, so the basename's leading space stays part of the path.
+        assert_eq!(
+            resolve_module_offset_with_base(&maps, "/tmp/ spaced name+0x10").map(|(addr, _)| addr),
+            Some(0x1010)
         );
     }
 
