@@ -146,6 +146,9 @@ pub struct CodeView {
     pub pid: Option<u32>,
     /// Every mapping, so module names and offsets stay available.
     pub mappings: Vec<Mapping>,
+    /// Bumped whenever `mappings` is replaced; in-flight and cached scans
+    /// remember the revision they were computed against.
+    pub map_revision: u64,
     /// Selection index into the executable mappings.
     pub selected_mapping: usize,
     /// What the sidebar is listing.
@@ -176,23 +179,29 @@ pub struct CodeView {
     /// Bounds of the mapping the current window was decoded from.
     pub view_lo: u64,
     pub view_hi: u64,
-    /// (anchor, cursor) pairs, so `u` can retrace a jump.
-    pub history: Vec<(u64, usize)>,
-    /// Finished scans per `(pid, range)`, so reopening is instant.
-    ref_cache: Recent<(u32, AddrRange), Vec<Reference>>,
-    /// Finished pointer scans per `(pid, target)`.
-    pointer_cache: Recent<(u32, u64), Vec<Pointer>>,
+    /// Addresses of instructions jumped from, so `u` can retrace a jump.
+    pub history: Vec<u64>,
+    /// Finished scans per `(pid, revision, range)`, so reopening is instant
+    /// only while the maps still match the ones the scan saw.
+    ref_cache: Recent<(u32, u64, AddrRange), Vec<Reference>>,
+    /// Finished pointer scans per `(pid, revision, target)`.
+    pointer_cache: Recent<(u32, u64, u64), Vec<Pointer>>,
     /// The Analyze report on screen, if any.
     pub trace: Option<TraceReport>,
+    /// A report put aside when a path was opened; `u` restores it.
+    pub trace_suspended: Option<TraceReport>,
     /// The address `r` re-traces and `Esc` returns to in the hex view.
     pub trace_target: Option<u64>,
     pub trace_label: Option<String>,
     /// Selected path in the report.
     pub trace_state: ListState,
-    /// First report line shown; the renderer keeps the selected path visible.
+    /// First report display row shown; the renderer clamps it and scrolls to
+    /// a newly selected path.
     pub trace_scroll: usize,
-    /// Finished traces per `(pid, target)`.
-    trace_cache: Recent<(u32, u64), TraceReport>,
+    /// Selection the renderer last scrolled to, so manual scrolling is kept.
+    pub trace_shown: Option<usize>,
+    /// Finished traces per `(pid, revision, target)`.
+    trace_cache: Recent<(u32, u64, u64), TraceReport>,
 }
 
 impl CodeView {
@@ -200,6 +209,7 @@ impl CodeView {
         CodeView {
             pid: None,
             mappings: Vec::new(),
+            map_revision: 0,
             selected_mapping: 0,
             sidebar: Sidebar::Mappings,
             refs: Vec::new(),
@@ -227,10 +237,12 @@ impl CodeView {
             ref_cache: Recent::new(),
             pointer_cache: Recent::new(),
             trace: None,
+            trace_suspended: None,
             trace_target: None,
             trace_label: None,
             trace_state: ListState::default(),
             trace_scroll: 0,
+            trace_shown: None,
             trace_cache: Recent::new(),
         }
     }
@@ -238,6 +250,7 @@ impl CodeView {
     /// Forgets the old process's addresses and loads the new one's maps.
     pub fn reset(&mut self, pid: Option<u32>) {
         self.pid = pid;
+        self.map_revision = self.map_revision.wrapping_add(1);
         self.mappings = pid
             .and_then(|pid| maps::read_maps(pid).ok())
             .unwrap_or_default();
@@ -266,10 +279,12 @@ impl CodeView {
         self.ref_cache.clear();
         self.pointer_cache.clear();
         self.trace = None;
+        self.trace_suspended = None;
         self.trace_target = None;
         self.trace_label = None;
         self.trace_state.select(None);
         self.trace_scroll = 0;
+        self.trace_shown = None;
         self.trace_cache.clear();
     }
 
@@ -287,6 +302,7 @@ impl CodeView {
         }
         let selected = self.selected_mapping().map(|mapping| mapping.start);
         self.mappings = mappings;
+        self.map_revision = self.map_revision.wrapping_add(1);
         let starts: Vec<u64> = self.executable().map(|mapping| mapping.start).collect();
         self.selected_mapping = maps::reselect_index(&starts, selected, self.selected_mapping);
         true
@@ -324,56 +340,62 @@ impl CodeView {
 
     pub fn cached_refs(&self, range: AddrRange) -> Option<&[Reference]> {
         let pid = self.pid?;
-        self.ref_cache.get(&(pid, range)).map(Vec::as_slice)
+        self.ref_cache
+            .get(&(pid, self.map_revision, range))
+            .map(Vec::as_slice)
     }
 
     pub fn remember_refs(&mut self, range: AddrRange, refs: Vec<Reference>) -> Vec<Reference> {
         if let Some(pid) = self.pid {
-            self.ref_cache.insert((pid, range), refs.clone());
+            self.ref_cache
+                .insert((pid, self.map_revision, range), refs.clone());
         }
         refs
     }
 
     pub fn forget_refs(&mut self, range: AddrRange) {
         if let Some(pid) = self.pid {
-            self.ref_cache.remove(&(pid, range));
+            self.ref_cache.remove(&(pid, self.map_revision, range));
         }
     }
 
     pub fn cached_pointers(&self, target: u64) -> Option<&[Pointer]> {
         let pid = self.pid?;
-        self.pointer_cache.get(&(pid, target)).map(Vec::as_slice)
+        self.pointer_cache
+            .get(&(pid, self.map_revision, target))
+            .map(Vec::as_slice)
     }
 
     pub fn remember_pointers(&mut self, target: u64, pointers: Vec<Pointer>) -> Vec<Pointer> {
         if let Some(pid) = self.pid {
-            self.pointer_cache.insert((pid, target), pointers.clone());
+            self.pointer_cache
+                .insert((pid, self.map_revision, target), pointers.clone());
         }
         pointers
     }
 
     pub fn forget_pointers(&mut self, target: u64) {
         if let Some(pid) = self.pid {
-            self.pointer_cache.remove(&(pid, target));
+            self.pointer_cache.remove(&(pid, self.map_revision, target));
         }
     }
 
     pub fn cached_trace(&self, target: u64) -> Option<&TraceReport> {
         let pid = self.pid?;
-        self.trace_cache.get(&(pid, target))
+        self.trace_cache.get(&(pid, self.map_revision, target))
     }
 
     pub fn remember_trace(&mut self, report: TraceReport) -> TraceReport {
         if let Some(pid) = self.pid {
             self.trace_cache
-                .insert((pid, report.target), report.clone());
+                .insert((pid, self.map_revision, report.target), report.clone());
         }
         report
     }
 
     pub fn forget_trace(&mut self, target: u64) {
         if let Some(pid) = self.pid {
-            self.trace_cache.remove(&(pid, target));
+            self.trace_cache.remove(&(pid, self.map_revision, target));
         }
     }
 
@@ -477,6 +499,8 @@ pub struct XrefJob {
     /// Where the finished list should return to on Esc.
     ret: Sidebar,
     pub since: Instant,
+    /// Mapping revision the worker captured.
+    revision: u64,
 }
 
 impl XrefJob {
@@ -499,6 +523,8 @@ pub struct PointerJob {
     pub target: u64,
     pub label: Option<String>,
     pub since: Instant,
+    /// Mapping revision the worker captured.
+    revision: u64,
 }
 
 impl PointerJob {
@@ -569,6 +595,8 @@ pub struct TraceJob {
     pub label: Option<String>,
     pub since: Instant,
     pub progress: Arc<TraceProgress>,
+    /// Mapping revision the worker captured.
+    revision: u64,
 }
 
 impl TraceJob {
@@ -603,6 +631,14 @@ impl App {
     /// Loads the maps the first time the tab is needed, and reloads them when
     /// the earlier read failed.
     pub(super) fn ensure_code(&mut self) {
+        // A dead scanmem session must not re-read /proc for a pid that may have
+        // been recycled; the target is only a display remnant now.
+        if self.backend_dead {
+            if self.code.pid.is_some() {
+                self.reset_code(None);
+            }
+            return;
+        }
         let pid = self.target.as_ref().map(|target| target.pid);
         if self.code.pid != pid {
             return self.reset_code(pid);
@@ -729,6 +765,7 @@ impl App {
             label: label.clone(),
             since: Instant::now(),
             progress,
+            revision: self.code.map_revision,
         });
         let described = what(AddrRange::one(target), label);
         self.say(
@@ -740,6 +777,7 @@ impl App {
     fn show_trace(&mut self, report: TraceReport) {
         self.tab = Tab::Code;
         self.code.data = None;
+        self.code.trace_suspended = None;
         let count = report.paths.len();
         let stats = report.stats;
         let refs = report.refs.len();
@@ -751,6 +789,7 @@ impl App {
         self.code.trace = Some(report);
         self.code.trace_state.select((count > 0).then_some(0));
         self.code.trace_scroll = 0;
+        self.code.trace_shown = None;
         self.code.focus = CodeFocus::Disassembly;
         self.redraw = true;
         if stats.cancelled {
@@ -797,6 +836,7 @@ impl App {
 
     /// Closes the report and returns to the hex view it replaced.
     fn close_trace(&mut self) {
+        self.code.trace_suspended = None;
         let Some(report) = self.code.trace.take() else {
             return;
         };
@@ -872,6 +912,14 @@ impl App {
         true
     }
 
+    /// Puts the report aside so the destination owns navigation; `u` brings
+    /// the report back.
+    fn suspend_trace(&mut self) {
+        if let Some(report) = self.code.trace.take() {
+            self.code.trace_suspended = Some(report);
+        }
+    }
+
     /// Decodes around `addr`; `remember` pushes the current view onto the
     /// history first. Keeps the old view when the new one cannot be decoded.
     fn jump_code(&mut self, addr: u64, remember: bool) -> bool {
@@ -884,7 +932,11 @@ impl App {
             return false;
         };
         if !mapping.executable() {
-            return self.show_data(addr);
+            let shown = self.show_data(addr);
+            if shown {
+                self.suspend_trace();
+            }
+            return shown;
         }
         let decoded = self.target.as_ref().and_then(|target| {
             let memory = target.memory().ok()?;
@@ -911,18 +963,25 @@ impl App {
             .iter()
             .position(|line| line.addr == addr)
             .unwrap_or(0);
-        if remember && let Some(anchor) = self.code.anchor {
-            let here = (anchor, self.code.cursor);
-            if self.code.history.last() != Some(&here) {
-                if self.code.history.len() >= HISTORY_LIMIT {
-                    self.code.history.remove(0);
-                }
-                self.code.history.push(here);
+        let here = self
+            .code
+            .lines
+            .get(self.code.cursor)
+            .map(|line| line.addr)
+            .or(self.code.anchor);
+        if remember
+            && let Some(here) = here
+            && self.code.history.last() != Some(&here)
+        {
+            if self.code.history.len() >= HISTORY_LIMIT {
+                self.code.history.remove(0);
             }
+            self.code.history.push(here);
         }
         self.code
             .set_window(window, cursor, mapping.start, mapping.end);
         self.code.data = None;
+        self.suspend_trace();
         self.code.focus = CodeFocus::Disassembly;
         self.tab = Tab::Code;
         self.redraw = true;
@@ -1080,6 +1139,9 @@ impl App {
                 "A pointer scan is already running (Esc stops it)",
             );
         }
+        if self.trace_job.is_some() {
+            return self.say(Level::Warn, "A trace is already running (Esc stops it)");
+        }
         if self.job.is_some() || self.range_job.is_some() {
             return self.say(Level::Warn, "scanmem is busy");
         }
@@ -1128,6 +1190,7 @@ impl App {
             label,
             ret,
             since: Instant::now(),
+            revision: self.code.map_revision,
         });
         self.say(
             Level::Info,
@@ -1198,6 +1261,7 @@ impl App {
             target,
             label,
             since: Instant::now(),
+            revision: self.code.map_revision,
         });
         self.say(
             Level::Info,
@@ -1227,6 +1291,12 @@ impl App {
         }
         match outcome {
             XrefOutcome::Done(refs) => {
+                if job.revision != self.code.map_revision {
+                    return self.say(
+                        Level::Warn,
+                        "The process's mappings changed during the scan; press f to scan again.",
+                    );
+                }
                 let refs = self.code.remember_refs(job.range, refs);
                 self.show_refs(job.range, job.label, refs, job.ret);
             }
@@ -1256,6 +1326,12 @@ impl App {
         }
         match outcome {
             PointerOutcome::Done(pointers) => {
+                if job.revision != self.code.map_revision {
+                    return self.say(
+                        Level::Warn,
+                        "The process's mappings changed during the scan; press P to scan again.",
+                    );
+                }
                 let pointers = self.code.remember_pointers(job.target, pointers);
                 self.show_pointers(job.target, job.label, pointers);
             }
@@ -1276,12 +1352,24 @@ impl App {
                 }
             },
         };
-        self.trace_job.take();
+        let Some(job) = self.trace_job.take() else {
+            return;
+        };
         self.redraw = true;
         match outcome {
             TraceOutcome::Done(report) => {
-                let report = self.code.remember_trace(*report);
+                if job.revision != self.code.map_revision {
+                    return self.say(
+                        Level::Warn,
+                        "The process's mappings changed during the trace; press x to analyze again.",
+                    );
+                }
                 let cancelled = report.stats.cancelled;
+                let report = if cancelled {
+                    *report
+                } else {
+                    self.code.remember_trace(*report)
+                };
                 self.show_trace(report);
                 if cancelled {
                     self.say(
@@ -1408,7 +1496,9 @@ impl App {
 
     /// Enter on a mapping, a reference, a pointer slot, or a branch.
     pub(super) fn code_open(&mut self) {
-        if let Some(cursor) = self.code.data.as_ref().map(|data| data.cursor) {
+        if self.code.focus == CodeFocus::Disassembly
+            && let Some(cursor) = self.code.data.as_ref().map(|data| data.cursor)
+        {
             if let Some(target) = self.executable_value(cursor) {
                 self.jump_code(target, true);
                 return;
@@ -1567,6 +1657,15 @@ impl App {
 
     /// `u`: undo a jump, close the hex view, leave a list, or return focus.
     pub(super) fn code_back(&mut self) {
+        if let Some(report) = self.code.trace_suspended.take() {
+            self.code.trace = Some(report);
+            self.code.trace_shown = None;
+            self.code.focus = CodeFocus::Disassembly;
+            self.code.data = None;
+            self.redraw = true;
+            self.say(Level::Info, "Back to the trace report.");
+            return;
+        }
         if self.code.trace.is_some() {
             self.close_trace();
             return;
@@ -1576,11 +1675,10 @@ impl App {
             self.say(Level::Info, "Back to the disassembly.");
             return;
         }
-        if let Some((anchor, cursor)) = self.code.history.pop() {
-            if self.jump_code(anchor, false) {
-                self.code.cursor = cursor.min(self.code.lines.len().saturating_sub(1));
-                self.code.ensure_visible();
-            }
+        if let Some(addr) = self.code.history.pop() {
+            // jump_code selects the instruction by address, which survives a
+            // rebuilt window that starts on a different row.
+            self.jump_code(addr, false);
             return;
         }
         match self.code.sidebar {
@@ -1640,15 +1738,16 @@ impl App {
         self.code.bytes = !self.code.bytes;
     }
 
-    /// Moves the selected path in the trace report.
+    /// Moves the selected path in the trace report. With at most one candidate
+    /// there is nothing to select, so the same keys scroll the report instead.
     fn move_trace(&mut self, delta: isize) {
         let count = self
             .code
             .trace
             .as_ref()
             .map_or(0, |report| report.paths.len());
-        if count == 0 {
-            return;
+        if count <= 1 {
+            return self.trace_scroll_by(delta);
         }
         let current = self.code.trace_state.selected().unwrap_or(0).cast_signed();
         let max = count.cast_signed() - 1;
@@ -1657,12 +1756,29 @@ impl App {
         self.redraw = true;
     }
 
-    pub(super) fn code_move(&mut self, delta: isize) {
-        if self.code.trace.is_some() && self.code.focus == CodeFocus::Disassembly {
-            return self.move_trace(delta);
+    /// Scrolls the report by display rows; the renderer clamps the top.
+    fn trace_scroll_by(&mut self, delta: isize) {
+        let current = self.code.trace_scroll.cast_signed();
+        self.code.trace_scroll = current.saturating_add(delta).max(0).cast_unsigned();
+        self.redraw = true;
+    }
+
+    /// PageUp/PageDown: scroll a report, otherwise move the current list.
+    pub(super) fn code_page(&mut self, delta: isize) {
+        if self.code.focus == CodeFocus::Disassembly && self.code.trace.is_some() {
+            return self.trace_scroll_by(delta);
         }
-        if self.code.data.is_some() {
-            return self.data_move(delta);
+        self.code_move(delta);
+    }
+
+    pub(super) fn code_move(&mut self, delta: isize) {
+        if self.code.focus == CodeFocus::Disassembly {
+            if self.code.trace.is_some() {
+                return self.move_trace(delta);
+            }
+            if self.code.data.is_some() {
+                return self.data_move(delta);
+            }
         }
         match self.code.focus {
             CodeFocus::Disassembly => self.move_disassembly(delta),
@@ -1671,7 +1787,10 @@ impl App {
     }
 
     pub(super) fn code_move_horizontal(&mut self, delta: isize) {
-        if self.code.data.is_none() || self.code.trace.is_some() {
+        if self.code.focus != CodeFocus::Disassembly
+            || self.code.data.is_none()
+            || self.code.trace.is_some()
+        {
             return;
         }
         let Some(cursor) = self.code.data.as_ref().map(|data| data.cursor) else {
@@ -1882,6 +2001,7 @@ impl App {
             RefKind::Absolute => "abs",
             RefKind::Indexed => "idx",
             RefKind::Immediate => "imm",
+            RefKind::Branch => "br",
         }
     }
 }
@@ -2040,6 +2160,11 @@ mod tests {
         let range = AddrRange::one(0x1000);
         view.remember_refs(range, Vec::new());
         assert!(view.cached_refs(range).is_some());
+        view.map_revision += 1;
+        assert!(
+            view.cached_refs(range).is_none(),
+            "a mapping change invalidates old results"
+        );
         view.forget_refs(range);
         assert!(view.cached_refs(range).is_none());
 
@@ -2067,6 +2192,7 @@ mod tests {
         assert_eq!(App::ref_kind_text(RefKind::Absolute), "abs");
         assert_eq!(App::ref_kind_text(RefKind::Indexed), "idx");
         assert_eq!(App::ref_kind_text(RefKind::Immediate), "imm");
+        assert_eq!(App::ref_kind_text(RefKind::Branch), "br");
     }
 
     #[test]

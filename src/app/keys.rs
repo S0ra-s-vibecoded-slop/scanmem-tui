@@ -147,7 +147,7 @@ impl App {
     fn page(&mut self, delta: isize) {
         match self.tab {
             Tab::Scripts => self.scripts.scroll_preview(delta),
-            Tab::Code => self.code_move(delta),
+            Tab::Code => self.code_page(delta),
             Tab::Memory => self.move_selection(delta),
         }
     }

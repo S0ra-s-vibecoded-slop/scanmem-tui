@@ -10,10 +10,12 @@ use crate::maps::Mapping;
 use crate::memio::MemIo;
 use crate::scanner::ScanControl;
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, OpKind, Register,
+    Decoder, DecoderOptions, FlowControl, Formatter, Instruction, InstructionInfo,
+    InstructionInfoFactory, IntelFormatter, OpAccess, OpKind, Register,
 };
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io;
 use std::time::Instant;
 
@@ -332,6 +334,8 @@ pub enum RefKind {
     /// base, while the entry is chosen at runtime.
     Indexed,
     Immediate,
+    /// A direct call/jump target.
+    Branch,
 }
 
 /// One address, or an inclusive span of addresses to look for.
@@ -388,6 +392,9 @@ pub struct Reference {
     pub target: u64,
     pub text: String,
     pub kind: RefKind,
+    /// Whether the instruction reads the referenced memory. A `lea` encodes
+    /// an address without loading from it, so it is an address reference only.
+    pub loads: bool,
 }
 
 /// A memory slot holding a pointer into the scanned object.
@@ -465,7 +472,8 @@ pub struct TraceRoot {
 }
 
 /// A candidate chain, ordered root → target. `code` is the instruction that
-/// loads the root, when the static reference pass proved one.
+/// references the root, when the static reference pass found one; `loads`
+/// says whether it reads that slot or merely computes its address.
 #[derive(Clone, Debug)]
 pub struct TracePath {
     pub hops: Vec<Hop>,
@@ -765,8 +773,10 @@ pub fn scan_pointers(
                     reader,
                     mapping,
                     PointerTarget::Window { lo, hi: target },
+                    PointerCap::First,
                     control,
                 )
+                .0
             }
         })
         .collect();
@@ -791,11 +801,21 @@ pub fn scan_pointers_many(
     frontier: &HashSet<u64>,
     window: Option<AddrRange>,
     align: usize,
+    include_stack: bool,
     control: &ScanControl,
-) -> Vec<Pointer> {
+) -> (Vec<Pointer>, bool) {
+    // The trace cannot use slots in executable or (by default) stack
+    // mappings, so leave those regions out before the cap rather than letting
+    // their hits crowd out eligible candidates.
     let writable: Vec<&Mapping> = mappings
         .iter()
-        .filter(|mapping| mapping.readable() && mapping.writable())
+        .filter(|mapping| {
+            mapping.readable()
+                && mapping.writable()
+                && !mapping.executable()
+                && (include_stack
+                    || crate::maps::region_kind(mapping) != crate::maps::RegionKind::Stack)
+        })
         .collect();
     let total = writable.iter().map(|mapping| mapping.len()).sum();
     control.set_total(total);
@@ -804,22 +824,30 @@ pub fn scan_pointers_many(
         window,
         align: u64::try_from(align.max(1)).unwrap_or(1),
     };
-    let per_mapping: Vec<Vec<Pointer>> = writable
+    let per_mapping: Vec<(Vec<Pointer>, bool)> = writable
         .par_iter()
         .map(|mapping| {
             if control.cancelled() {
-                Vec::new()
+                (Vec::new(), false)
             } else {
-                scan_mapping_pointers(reader, mapping, target, control)
+                scan_mapping_pointers(reader, mapping, target, PointerCap::Best, control)
             }
         })
         .collect();
-    let mut found: Vec<Pointer> = per_mapping.into_iter().flatten().collect();
+    let mut dropped = control.cancelled();
+    let mut found: Vec<Pointer> = Vec::new();
+    for (pointers, capped) in per_mapping {
+        found.extend(pointers);
+        dropped |= capped;
+    }
     found.sort_by_key(|pointer| pointer.slot);
     found.dedup_by_key(|pointer| pointer.slot);
     found.sort_by_key(|pointer| (!frontier.contains(&pointer.value), pointer.slot));
-    found.truncate(POINTER_MAX_RESULTS);
-    found
+    if found.len() > POINTER_MAX_RESULTS {
+        found.truncate(POINTER_MAX_RESULTS);
+        dropped = true;
+    }
+    (found, dropped)
 }
 
 #[derive(Clone, Copy)]
@@ -844,6 +872,43 @@ impl PointerTarget<'_> {
                     && (set.contains(&value) || window.is_some_and(|range| range.contains(value)))
             }
         }
+    }
+
+    /// Larger is worse: furthest below the target, then highest slot. Exact
+    /// frontier hits outrank first-edge window hits.
+    fn rank(self, value: u64, slot: u64) -> (u64, u64) {
+        match self {
+            PointerTarget::Window { hi, .. } => (hi.saturating_sub(value), slot),
+            PointerTarget::Many { set, .. } => (u64::from(!set.contains(&value)), slot),
+        }
+    }
+}
+
+/// How many matches one mapping keeps, and whether it stops or keeps looking.
+#[derive(Clone, Copy)]
+enum PointerCap {
+    /// The manual scan: first matches win, then the mapping is done.
+    First,
+    /// The trace: keep the best-ranked matches and keep scanning for better.
+    Best,
+}
+
+/// A heap entry ordered only by rank, so equal ranks don't need `Pointer: Ord`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RankedPointer {
+    rank: (u64, u64),
+    pointer: Pointer,
+}
+
+impl Ord for RankedPointer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank.cmp(&other.rank)
+    }
+}
+
+impl PartialOrd for RankedPointer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -896,7 +961,16 @@ pub fn trace_with_progress(
         let set: HashSet<u64> = frontier.iter().copied().collect();
         let window = (depth == 0)
             .then(|| AddrRange::span(target.saturating_sub(options.first_window), target));
-        let pointers = scan_pointers_many(reader, mappings, &set, window, options.align, control);
+        let (pointers, dropped) = scan_pointers_many(
+            reader,
+            mappings,
+            &set,
+            window,
+            options.align,
+            options.include_stack,
+            control,
+        );
+        stats.truncated |= dropped;
         levels += 1;
         let mut next: Vec<(Hop, bool)> = Vec::new();
         for pointer in pointers {
@@ -956,7 +1030,16 @@ pub fn trace_with_progress(
     if !roots.is_empty() && !control.cancelled() {
         let root_set: HashSet<u64> = roots.iter().map(|hop| hop.slot).collect();
         for reference in scan_refs_many(reader, mappings, &root_set, control) {
-            code_by_slot.entry(reference.target).or_insert(reference);
+            match code_by_slot.entry(reference.target) {
+                Entry::Vacant(entry) => {
+                    entry.insert(reference);
+                }
+                Entry::Occupied(mut entry) => {
+                    if !entry.get().loads && reference.loads {
+                        entry.insert(reference);
+                    }
+                }
+            }
         }
     }
 
@@ -1030,7 +1113,11 @@ pub fn trace_with_progress(
 fn rank_paths(paths: &mut [TracePath]) {
     paths.sort_by_key(|path| {
         (
-            path.code.is_none(),
+            match &path.code {
+                None => 2_u8,
+                Some(code) if code.loads => 0,
+                Some(_) => 1,
+            },
             path.root.is_none(),
             path.offset != 0,
             path.hops.len(),
@@ -1081,6 +1168,7 @@ fn scan_mapping(
 ) -> Vec<Reference> {
     let mut found = Vec::new();
     let mut formatter = intel_formatter();
+    let mut info_factory = InstructionInfoFactory::new();
     let mut chunk = vec![0_u8; SCAN_CHUNK];
     let mut addr = mapping.start;
     // An instruction may straddle a chunk boundary; its bytes (and exact
@@ -1108,14 +1196,18 @@ fn scan_mapping(
                 return found;
             }
             let instr = decoder.decode();
-            if let Some((target, kind)) = targets.target_of(&instr) {
+            if let Some((target, kind)) = targets.target_of(&instr)
+                && found.len() < XREF_MAX_RESULTS
+            {
                 let mut text = String::new();
                 formatter.format(&instr, &mut text);
+                let info = info_factory.info(&instr);
                 found.push(Reference {
                     addr: instr.ip(),
                     target,
                     text,
                     kind,
+                    loads: operand_reads_memory(&instr, info),
                 });
             }
         }
@@ -1137,11 +1229,17 @@ fn scan_mapping_pointers(
     reader: &dyn ReadBytes,
     mapping: &Mapping,
     target: PointerTarget<'_>,
+    cap: PointerCap,
     control: &ScanControl,
-) -> Vec<Pointer> {
+) -> (Vec<Pointer>, bool) {
     let mut found = Vec::new();
+    // Worst-first heap for `Best`: the root is the candidate we would drop.
+    let mut best: BinaryHeap<RankedPointer> = BinaryHeap::new();
+    let mut dropped = false;
     let mut chunk = vec![0_u8; SCAN_CHUNK];
+    let mut chunk_mask = vec![false; SCAN_CHUNK];
     let mut carry: Vec<u8> = Vec::new();
+    let mut carry_mask: Vec<bool> = Vec::new();
     let mut carry_addr = mapping.start;
     let mut addr = mapping.start;
     while addr < mapping.end && !control.cancelled() {
@@ -1149,27 +1247,102 @@ fn scan_mapping_pointers(
         if len == 0 {
             break;
         }
-        read_filled(reader, addr, &mut chunk[..len]);
+        read_filled_masked(reader, addr, &mut chunk[..len], &mut chunk_mask[..len]);
         control.add_done(u64::try_from(len).unwrap_or(0));
         let mut data = Vec::with_capacity(carry.len() + len);
         data.extend_from_slice(&carry);
         data.extend_from_slice(&chunk[..len]);
+        let mut mask = Vec::with_capacity(carry_mask.len() + len);
+        mask.extend_from_slice(&carry_mask);
+        mask.extend_from_slice(&chunk_mask[..len]);
         for (offset, bytes) in data.windows(8).enumerate() {
-            if control.cancelled() || found.len() >= POINTER_MAX_RESULTS {
-                return found;
+            if control.cancelled() {
+                break;
+            }
+            // A window filled with `int3` is unreadable memory, not contents.
+            if !mask[offset..offset + 8].iter().all(|readable| *readable) {
+                continue;
             }
             let value = u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]));
             let slot = carry_addr.saturating_add(u64::try_from(offset).unwrap_or(u64::MAX));
-            if target.matches(value, slot) {
-                found.push(Pointer { slot, value });
+            if !target.matches(value, slot) {
+                continue;
+            }
+            let pointer = Pointer { slot, value };
+            match cap {
+                PointerCap::First => {
+                    found.push(pointer);
+                    if found.len() >= POINTER_MAX_RESULTS {
+                        return (found, false);
+                    }
+                }
+                PointerCap::Best => {
+                    let rank = target.rank(value, slot);
+                    let ranked = RankedPointer { rank, pointer };
+                    if best.len() < POINTER_MAX_RESULTS {
+                        best.push(ranked);
+                    } else if best.peek().is_some_and(|worst| ranked.rank < worst.rank) {
+                        best.pop();
+                        best.push(ranked);
+                        dropped = true;
+                    } else {
+                        dropped = true;
+                    }
+                }
             }
         }
         let keep = data.len().min(7);
         carry = data.split_off(data.len() - keep);
+        carry_mask = mask.split_off(mask.len() - keep);
         carry_addr = carry_addr.saturating_add(u64::try_from(data.len()).unwrap_or(0));
         addr = addr.saturating_add(u64::try_from(len).unwrap_or(0));
     }
-    found
+    if matches!(cap, PointerCap::Best) {
+        found = best.into_iter().map(|entry| entry.pointer).collect();
+    }
+    (found, dropped)
+}
+
+/// [`read_filled`], also marking which bytes actually came from memory.
+fn read_filled_masked(reader: &dyn ReadBytes, addr: u64, buf: &mut [u8], mask: &mut [bool]) {
+    if reader.read_bytes(addr, buf).is_ok() {
+        mask.fill(true);
+        return;
+    }
+    let mut done = 0_usize;
+    while done < buf.len() {
+        let at = addr.saturating_add(u64::try_from(done).unwrap_or(u64::MAX));
+        let page_left = PAGE - at % PAGE;
+        let len = usize::try_from(page_left)
+            .unwrap_or(buf.len() - done)
+            .min(buf.len() - done);
+        let part = &mut buf[done..done + len];
+        let part_mask = &mut mask[done..done + len];
+        if reader.read_bytes(at, part).is_ok() {
+            part_mask.fill(true);
+        } else {
+            read_pieces_masked(reader, at, part, part_mask);
+        }
+        done += len;
+    }
+}
+
+fn read_pieces_masked(reader: &dyn ReadBytes, addr: u64, buf: &mut [u8], mask: &mut [bool]) {
+    const PIECE: usize = 16;
+    let mut done = 0_usize;
+    while done < buf.len() {
+        let len = PIECE.min(buf.len() - done);
+        let at = addr.saturating_add(u64::try_from(done).unwrap_or(u64::MAX));
+        let part = &mut buf[done..done + len];
+        let part_mask = &mut mask[done..done + len];
+        if reader.read_bytes(at, part).is_ok() {
+            part_mask.fill(true);
+        } else {
+            part.fill(UNREADABLE);
+            part_mask.fill(false);
+        }
+        done += len;
+    }
 }
 
 /// What an address is matched against during a scan.
@@ -1201,8 +1374,9 @@ impl TargetSet<'_> {
 
 /// Every address the instruction encodes as a possible reference, in decode
 /// order: a RIP-relative operand, then base-less absolute/indexed operands,
-/// then immediates. An instruction can name more than one (e.g. a store with
-/// an address and an immediate), so scans check all of them.
+/// then immediates and direct branch targets. An instruction can name more
+/// than one (e.g. a store with an address and an immediate), so scans check
+/// all of them.
 fn reference_targets(instr: &Instruction) -> impl Iterator<Item = (u64, RefKind)> + '_ {
     let rip = instr
         .is_ip_rel_memory_operand()
@@ -1217,6 +1391,18 @@ fn reference_targets(instr: &Instruction) -> impl Iterator<Item = (u64, RefKind)
 /// The first address an instruction encodes, if any.
 fn reference_target(instr: &Instruction) -> Option<(u64, RefKind)> {
     reference_targets(instr).next()
+}
+
+/// Whether the instruction reads any of its memory operands. `lea` and
+/// prefetch-style instructions encode an address without reading it.
+fn operand_reads_memory(instr: &Instruction, info: &InstructionInfo) -> bool {
+    (0..instr.op_count()).any(|index| {
+        instr.op_kind(index) == OpKind::Memory
+            && matches!(
+                info.op_access(index),
+                OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            )
+    })
 }
 
 fn operand_target(instr: &Instruction, kind: OpKind) -> Option<(u64, RefKind)> {
@@ -1234,6 +1420,9 @@ fn operand_target(instr: &Instruction, kind: OpKind) -> Option<(u64, RefKind)> {
                 },
             ))
         }
+        OpKind::NearBranch16 => Some((u64::from(instr.near_branch16()), RefKind::Branch)),
+        OpKind::NearBranch32 => Some((u64::from(instr.near_branch32()), RefKind::Branch)),
+        OpKind::NearBranch64 => Some((instr.near_branch64(), RefKind::Branch)),
         OpKind::Immediate8 => Some((u64::from(instr.immediate8()), RefKind::Immediate)),
         OpKind::Immediate16 => Some((u64::from(instr.immediate16()), RefKind::Immediate)),
         OpKind::Immediate32 => Some((u64::from(instr.immediate32()), RefKind::Immediate)),
@@ -1306,7 +1495,7 @@ mod tests {
             offset: 0,
             dev: "00:00".into(),
             inode: 0,
-            path: Some("/bin/test".into()),
+            path: Some(b"/bin/test".to_vec()),
         }
     }
 
@@ -1326,7 +1515,7 @@ mod tests {
     /// A writable region with an explicit maps path (`[heap]`, `[stack]`, …).
     fn region_mapping(start: u64, len: u64, path: &str) -> Mapping {
         Mapping {
-            path: Some(path.to_string()),
+            path: Some(path.as_bytes().to_vec()),
             ..data_mapping(start, len)
         }
     }
@@ -1447,6 +1636,7 @@ mod tests {
             target: 0x40_0000,
             text: "mov rax,[rip+0x2ffff9]".to_string(),
             kind: RefKind::RipRelative,
+            loads: true,
         };
         let path = |root: Option<TraceRoot>, code: Option<Reference>, offset: u64, hops: usize| {
             TracePath {
@@ -1695,8 +1885,53 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].addr, 0x1000);
         assert_eq!(found[0].kind, RefKind::RipRelative);
+        assert!(found[0].loads);
         assert!(found[0].text.contains("mov"));
         assert_eq!(control.progress(), (7, 7));
+    }
+
+    #[test]
+    fn lea_is_an_address_reference_not_a_load() {
+        // lea rax,[rip+0x1000] at 0x1000: next ip 0x1007 + 0x1000 = 0x2007.
+        let code = Bytes::at(0x1000, &[0x48, 0x8d, 0x05, 0x00, 0x10, 0x00, 0x00]);
+        let found = scan(
+            &code,
+            &[mapping(0x1000, 7)],
+            AddrRange::one(0x2007),
+            &ScanControl::new(),
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, RefKind::RipRelative);
+        assert!(!found[0].loads, "lea must not claim to load the address");
+    }
+
+    #[test]
+    fn scan_finds_direct_branch_targets() {
+        // call rel32 -> 0x1010
+        let code = Bytes::at(0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00]);
+        let found = scan(
+            &code,
+            &[mapping(0x1000, 5)],
+            AddrRange::one(0x1010),
+            &ScanControl::new(),
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, RefKind::Branch);
+    }
+
+    #[test]
+    fn an_indirect_branch_records_its_slot_not_a_target() {
+        // call qword ptr [rip+0x1000] at 0x1000 -> slot 0x2006.
+        let code = Bytes::at(0x1000, &[0xff, 0x15, 0x00, 0x10, 0x00, 0x00]);
+        let found = scan(
+            &code,
+            &[mapping(0x1000, 6)],
+            AddrRange::one(0x2006),
+            &ScanControl::new(),
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, RefKind::RipRelative);
+        assert!(found[0].loads);
     }
 
     #[test]
@@ -1929,6 +2164,54 @@ mod tests {
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slot, 0x1_0000 + u64::try_from(at).unwrap());
+    }
+
+    #[test]
+    fn pointer_scan_does_not_trust_unreadable_bytes() {
+        // `read_filled` marks the hole with 0xcc; a slot made entirely of
+        // those bytes is not a pointer to 0xcccccccccccccccc.
+        let target = 0xcccc_cccc_cccc_cccc_u64;
+        let mem = Sparse::new(&[]);
+        let map = data_mapping(0x1_0000, 16);
+        let found = scan_pointers(&mem, &[map], target, &ScanControl::new());
+        assert!(found.is_empty(), "unreadable bytes must not match");
+    }
+
+    #[test]
+    fn trace_pointer_scan_keeps_better_matches_after_the_cap() {
+        let target = 0x40_0000_u64;
+        let count = POINTER_MAX_RESULTS + 1;
+        let mut data = Vec::with_capacity(count * 8);
+        for _ in 0..count - 1 {
+            data.extend_from_slice(&(target - 8).to_le_bytes());
+        }
+        data.extend_from_slice(&target.to_le_bytes());
+        let len = u64::try_from(data.len()).unwrap();
+        let mem = Bytes::at(0x1_0000, &data);
+        let maps = vec![data_mapping(0x1_0000, len)];
+        let set: HashSet<u64> = [target].into_iter().collect();
+        let window = Some(AddrRange::span(target - 0x1000, target));
+        let (found, dropped) =
+            scan_pointers_many(&mem, &maps, &set, window, 8, false, &ScanControl::new());
+        assert!(dropped, "the cap had to drop nearer non-exact matches");
+        assert!(found.iter().any(|pointer| pointer.value == target));
+    }
+
+    #[test]
+    fn trace_pointer_scan_skips_executable_mappings_before_the_cap() {
+        let target = 0x40_0000_u64;
+        let mut data = Vec::new();
+        for _ in 0..=POINTER_MAX_RESULTS {
+            data.extend_from_slice(&target.to_le_bytes());
+        }
+        let len = u64::try_from(data.len()).unwrap();
+        let mem = Bytes::at(0x1_0000, &data);
+        let mut exec = mapping(0x1_0000, len);
+        exec.perms.write = true;
+        let set: HashSet<u64> = [target].into_iter().collect();
+        let (found, _) =
+            scan_pointers_many(&mem, &[exec], &set, None, 8, false, &ScanControl::new());
+        assert!(found.is_empty(), "executable mappings are not trace slots");
     }
 
     #[test]

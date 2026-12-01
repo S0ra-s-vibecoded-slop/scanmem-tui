@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
 
 #[allow(clippy::struct_excessive_bools)] // it is /proc/<pid>/maps' four flags
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,8 +71,9 @@ pub struct Mapping {
     pub dev: String,
     pub inode: u64,
     /// File-backed path, or `[heap]`, `[stack]`, `[vdso]`, …; `None` for
-    /// anonymous mappings.
-    pub path: Option<String>,
+    /// anonymous mappings. Bytes, not text: a pathname need not be UTF-8, and
+    /// file identity must not depend on a lossy conversion.
+    pub path: Option<Vec<u8>>,
 }
 
 impl Mapping {
@@ -101,18 +101,17 @@ impl Mapping {
         self.perms.write && !self.is_empty()
     }
 
-    pub fn file_path(&self) -> Option<&str> {
-        self.path.as_deref().filter(|path| path.starts_with('/'))
+    pub fn file_path(&self) -> Option<&[u8]> {
+        self.path.as_deref().filter(|path| path.starts_with(b"/"))
     }
 
     /// What to show in the sidebar: the file name when there is one.
     pub fn display_name(&self) -> String {
         match self.path.as_deref() {
-            Some(path) if path.starts_with('/') => Path::new(path).file_name().map_or_else(
-                || path.to_string(),
-                |name| name.to_string_lossy().into_owned(),
-            ),
-            Some(path) if !path.is_empty() => path.to_string(),
+            Some(path) if path.starts_with(b"/") => {
+                String::from_utf8_lossy(basename(path)).into_owned()
+            }
+            Some(path) if !path.is_empty() => String::from_utf8_lossy(path).into_owned(),
             _ => "anonymous".to_string(),
         }
     }
@@ -145,9 +144,9 @@ impl RegionKind {
 /// the trace only scans writable memory, but Analyze checks it first.
 pub fn region_kind(mapping: &Mapping) -> RegionKind {
     match mapping.path.as_deref() {
-        Some("[heap]") => RegionKind::Heap,
-        Some("[stack]") => RegionKind::Stack,
-        Some(path) if path.starts_with('/') => RegionKind::Module,
+        Some(b"[heap]") => RegionKind::Heap,
+        Some(b"[stack]") => RegionKind::Stack,
+        Some(path) if path.starts_with(b"/") => RegionKind::Module,
         Some(_) => RegionKind::Other,
         None => RegionKind::Anonymous,
     }
@@ -155,31 +154,37 @@ pub fn region_kind(mapping: &Mapping) -> RegionKind {
 
 /// Every mapping of `pid`, in address order.
 pub fn read_maps(pid: u32) -> io::Result<Vec<Mapping>> {
-    let text = fs::read_to_string(format!("/proc/{pid}/maps"))?;
-    Ok(parse_maps(&text))
+    let bytes = fs::read(format!("/proc/{pid}/maps"))?;
+    Ok(parse_maps(bytes))
 }
 
-pub fn parse_maps(text: &str) -> Vec<Mapping> {
-    text.lines().filter_map(parse_line).collect()
+/// Parses maps text. Bytes are accepted because a pathname is not guaranteed
+/// to be UTF-8, and one such path must not discard the other mappings.
+pub fn parse_maps(text: impl AsRef<[u8]>) -> Vec<Mapping> {
+    text.as_ref()
+        .split(|byte| *byte == b'\n')
+        .filter_map(parse_line)
+        .collect()
 }
 
 /// One `start-end perms offset dev inode [path]` line. The path may contain
 /// spaces, so only the first five fields are split.
-fn parse_line(line: &str) -> Option<Mapping> {
-    let mut fields = line.splitn(6, ' ');
+fn parse_line(line: &[u8]) -> Option<Mapping> {
+    let mut fields = line.splitn(6, |byte| *byte == b' ');
     let range = fields.next()?;
-    let perms = Perms::parse(fields.next()?)?;
-    let offset = u64::from_str_radix(fields.next()?, 16).ok()?;
-    let dev = fields.next()?.to_string();
-    let inode = fields.next()?.parse().ok()?;
+    let perms = Perms::parse(std::str::from_utf8(fields.next()?).ok()?)?;
+    let offset = parse_hex(fields.next()?)?;
+    let dev = String::from_utf8_lossy(fields.next()?).into_owned();
+    let inode = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let path = fields
         .next()
-        .map(str::trim)
+        .map(trim_ascii)
         .filter(|path| !path.is_empty())
-        .map(str::to_string);
-    let (start, end) = range.split_once('-')?;
-    let start = u64::from_str_radix(start, 16).ok()?;
-    let end = u64::from_str_radix(end, 16).ok()?;
+        .map(<[u8]>::to_vec);
+    let dash = range.iter().position(|byte| *byte == b'-')?;
+    let (start, end) = range.split_at(dash);
+    let start = parse_hex(start)?;
+    let end = parse_hex(&end[1..])?;
     (end > start).then_some(Mapping {
         start,
         end,
@@ -189,6 +194,32 @@ fn parse_line(line: &str) -> Option<Mapping> {
         inode,
         path,
     })
+}
+
+fn parse_hex(bytes: &[u8]) -> Option<u64> {
+    u64::from_str_radix(std::str::from_utf8(bytes).ok()?, 16).ok()
+}
+
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = bytes {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = bytes {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn basename(path: &[u8]) -> &[u8] {
+    path.rsplit(|byte| *byte == b'/').next().unwrap_or(path)
 }
 
 /// Index to keep selected after the mapping list changes: the item with the
@@ -238,12 +269,41 @@ pub enum OffsetBase {
 }
 
 /// `some_module.so+0x1234`, or `[heap]+0x20`, for status lines and titles.
+/// Returns `None` when the mapping has no name; callers then show raw hex.
 pub fn module_and_offset(mappings: &[Mapping], addr: u64) -> Option<(String, u64)> {
     let mapping = mapping_at(mappings, addr)?;
+    let name = display_name_in(mappings, mapping)?;
     if let Some(base) = module_base(mappings, mapping) {
-        return Some((mapping.display_name(), addr.saturating_sub(base)));
+        return Some((name, addr.saturating_sub(base)));
     }
-    Some((mapping.display_name(), addr.saturating_sub(mapping.start)))
+    Some((name, addr.saturating_sub(mapping.start)))
+}
+
+/// The shortest unambiguous name for a mapping. Anonymous mappings have no
+/// name; a file basename shared by more than one module needs its full path.
+fn display_name_in(mappings: &[Mapping], mapping: &Mapping) -> Option<String> {
+    let path = mapping.path.as_deref()?;
+    if !path.starts_with(b"/") {
+        return Some(String::from_utf8_lossy(path).into_owned());
+    }
+    let base = basename(path);
+    let mut first: Option<&[u8]> = None;
+    let mut shared = false;
+    for other in mappings.iter().filter_map(Mapping::file_path) {
+        if basename(other) != base {
+            continue;
+        }
+        match first {
+            None => first = Some(other),
+            Some(seen) if seen != other => {
+                shared = true;
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    let name = if shared { path } else { base };
+    Some(String::from_utf8_lossy(name).into_owned())
 }
 
 pub fn format_module_offset(mappings: &[Mapping], addr: u64) -> String {
@@ -266,15 +326,16 @@ pub fn resolve_module_offset_with_base(
     let offset = offset.trim();
     let offset = offset.strip_prefix("0x").unwrap_or(offset);
     let offset = u64::from_str_radix(offset, 16).ok()?;
+    let module = module.as_bytes();
+    // A path-qualified input must match that exact path; a bare name may
+    // match by basename. `ends_with` would let `/usr/lib/libc.so.6` pick
+    // `/opt/usr/lib/libc.so.6`, which is a different module.
+    let qualified = module.contains(&b'/');
     let is_module = |mapping: &Mapping| {
         let Some(path) = mapping.path.as_deref() else {
             return false;
         };
-        path == module
-            || Path::new(path)
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy() == module)
-            || path.ends_with(module)
+        path == module || (!qualified && basename(path) == module)
     };
     let matched: Vec<&Mapping> = mappings
         .iter()
@@ -288,12 +349,18 @@ pub fn resolve_module_offset_with_base(
         .iter()
         .filter_map(|mapping| exec_base(mappings, mapping))
         .min();
-    let mapped = |addr: u64| mappings.iter().any(|mapping| mapping.contains(addr));
-    let candidate = lowest.checked_add(offset).filter(|addr| mapped(*addr));
+    // The resolved address must fall inside the module we matched, not just
+    // any mapping: the offset may otherwise land in an unrelated region.
+    let resolves_inside = |addr: u64| matched.iter().any(|mapping| mapping.contains(addr));
+    let candidate = lowest
+        .checked_add(offset)
+        .filter(|addr| resolves_inside(*addr));
     if let Some(addr) = candidate {
         return Some((addr, OffsetBase::LowestMapping));
     }
-    let addr = exec?.checked_add(offset).filter(|addr| mapped(*addr))?;
+    let addr = exec?
+        .checked_add(offset)
+        .filter(|addr| resolves_inside(*addr))?;
     Some((addr, OffsetBase::ExecSegment))
 }
 
@@ -315,8 +382,8 @@ mod tests {
         assert_eq!(maps.len(), 5);
         assert!(maps[0].path.is_none());
         assert!(maps[0].perms.write && !maps[0].perms.exec);
-        assert_eq!(maps[1].path.as_deref(), Some("[heap]"));
-        assert_eq!(maps[2].path.as_deref(), Some("/usr/bin/My Game.exe"));
+        assert_eq!(maps[1].path.as_deref(), Some(&b"[heap]"[..]));
+        assert_eq!(maps[2].path.as_deref(), Some(&b"/usr/bin/My Game.exe"[..]));
         assert_eq!(maps[2].perms.text(), "r-xp");
         assert_eq!(maps[2].offset, 0x2000);
         assert_eq!(maps[2].inode, 4242);
@@ -376,6 +443,77 @@ mod tests {
     }
 
     #[test]
+    fn a_full_path_matches_only_that_exact_module() {
+        let mut maps = parse_maps(MAPS);
+        // Same basename, different directory: a path-qualified lookup must
+        // not select this module by suffix.
+        maps.extend(parse_maps(
+            "9000-a000 r-xp 00000000 00:00 1 /opt/usr/lib/libc.so.6\n",
+        ));
+        assert_eq!(
+            resolve_module_offset_with_base(&maps, "/usr/lib/libc.so.6+0x10").map(|(addr, _)| addr),
+            Some(0x7f32_efdc_0010)
+        );
+        assert_eq!(
+            resolve_module_offset_with_base(&maps, "/usr/lib/libc.so.6+0x10").map(|(_, base)| base),
+            Some(OffsetBase::LowestMapping)
+        );
+    }
+
+    #[test]
+    fn shared_basenames_are_shown_with_their_full_path() {
+        let mut maps = parse_maps(MAPS);
+        maps.extend(parse_maps(
+            "9000-a000 r-xp 00000000 00:00 1 /opt/usr/lib/libc.so.6\n",
+        ));
+        assert_eq!(
+            format_module_offset(&maps, 0x7f32_efdc_0010),
+            "/usr/lib/libc.so.6+0x10"
+        );
+        // A unique basename still keeps the short form.
+        assert_eq!(
+            format_module_offset(&maps, 0x7f32_efd9_0010),
+            "My Game.exe+0x10"
+        );
+    }
+
+    #[test]
+    fn anonymous_mappings_fall_back_to_raw_hex() {
+        let maps = parse_maps(MAPS);
+        assert_eq!(
+            format_module_offset(&maps, 0x55db_444b_a010),
+            "0x55db444ba010"
+        );
+        assert_eq!(module_and_offset(&maps, 0x55db_444b_a010), None);
+    }
+
+    #[test]
+    fn a_non_utf8_pathname_does_not_discard_other_mappings() {
+        let maps = parse_maps(
+            &b"1000-2000 r--p 00000000 00:00 0 /tmp/\xff\n\
+2000-3000 r--p 00000000 00:00 0 /tmp/ok\n"[..],
+        );
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[0].path.as_deref(), Some(&b"/tmp/\xff"[..]));
+        assert_eq!(maps[1].path.as_deref(), Some(&b"/tmp/ok"[..]));
+    }
+
+    #[test]
+    fn a_resolved_offset_must_stay_inside_the_module() {
+        // `bss` sits above the displayed module range but inside an unrelated
+        // anonymous mapping; it must not steal the lowest-base candidate.
+        let maps = parse_maps(
+            "1000-2000 r-xp 00000000 00:00 1 /bin/mod\n\
+9000-a000 r-xp 00002000 00:00 1 /bin/mod\n\
+3000-4000 rw-p 00000000 00:00 0\n",
+        );
+        assert_eq!(
+            resolve_module_offset_with_base(&maps, "/bin/mod+0x2100"),
+            None
+        );
+    }
+
+    #[test]
     fn goto_accepts_the_executable_segments_base_too() {
         let maps = parse_maps(MAPS);
         // The exec mapping sits at 0x…d90000 with file offset 0x2000, so its
@@ -416,7 +554,7 @@ mod tests {
             offset: 0,
             dev: "00:00".to_string(),
             inode: 0,
-            path: Some("[stack]".to_string()),
+            path: Some(b"[stack]".to_vec()),
         });
         assert_eq!(region_kind(&maps[0]), RegionKind::Anonymous);
         assert_eq!(region_kind(&maps[1]), RegionKind::Heap);

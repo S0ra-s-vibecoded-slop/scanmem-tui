@@ -49,6 +49,7 @@ impl Picker {
     /// highlighted row is the one Enter will attach to.
     pub fn visible(&self) -> Vec<&(u32, String)> {
         let needle = self.filter.to_lowercase();
+        let typed = parsed_pid(&self.filter);
         let mut rows: Vec<&(u32, String)> = self
             .all
             .iter()
@@ -56,9 +57,12 @@ impl Picker {
                 needle.is_empty()
                     || name.to_lowercase().contains(&needle)
                     || pid.to_string().contains(&needle)
+                    // `01234` parses to pid 1234 but is not a substring of
+                    // its decimal text, so compare the parsed number too.
+                    || typed == Some(*pid)
             })
             .collect();
-        if let Some(pid) = parsed_pid(&self.filter)
+        if let Some(pid) = typed
             && let Some(index) = rows.iter().position(|(other, _)| *other == pid)
         {
             let row = rows.remove(index);
@@ -251,6 +255,17 @@ mod tests {
         picker.filter = "1234".to_string();
         let pids: Vec<u32> = picker.visible().iter().map(|(pid, _)| *pid).collect();
         assert_eq!(pids, vec![1234, 99]);
+    }
+
+    #[test]
+    fn a_padded_pid_still_selects_that_process() {
+        let mut picker = picker_with(&[(101_234, "beta"), (1234, "alpha")]);
+        picker.filter = "01234".to_string();
+        let pids: Vec<u32> = picker.visible().iter().map(|(pid, _)| *pid).collect();
+        // 1234 matches through the parsed number even though its digits do
+        // not contain "01234"; the shorter row is promoted, then the longer
+        // row still matches as a substring.
+        assert_eq!(pids, vec![1234, 101_234]);
     }
 
     #[test]

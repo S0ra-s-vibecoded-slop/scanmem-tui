@@ -36,7 +36,12 @@ fn draw_mappings(f: &mut Frame, app: &App, area: Rect) {
     let title = format!(" Mappings ({count} executable) ");
     let block = pane_block(title, app.code.focus == CodeFocus::Sidebar);
     if app.code.pid.is_none() {
-        return placeholder(f, block, area, "Pick a process first (p).");
+        return placeholder(
+            f,
+            block,
+            area,
+            "Pick a process first: press 1 for Memory, then p.",
+        );
     }
     if count == 0 {
         return placeholder(
@@ -183,7 +188,11 @@ fn draw_disassembly(f: &mut Frame, app: &mut App, area: Rect) {
 
     if app.code.pid.is_none() {
         f.render_widget(block, area);
-        return placeholder_inner(f, inner, "Pick a process first (p).");
+        return placeholder_inner(
+            f,
+            inner,
+            "Pick a process first: press 1 for Memory, then p.",
+        );
     }
     if app.code.lines.is_empty() {
         f.render_widget(block, area);
@@ -269,6 +278,7 @@ fn draw_trace(f: &mut Frame, app: &mut App, area: Rect) {
     );
     let inner = block.inner(area);
     let height = usize::from(inner.height).max(1);
+    let width = inner.width.max(1);
     let selected = app.code.trace_state.selected().unwrap_or(0);
     let (lines, selected_start) = {
         let Some(report) = &app.code.trace else {
@@ -300,13 +310,19 @@ fn draw_trace(f: &mut Frame, app: &mut App, area: Rect) {
         })
     };
 
-    let mut scroll = app.code.trace_scroll.min(lines.len().saturating_sub(1));
-    if let Some(start) = selected_start
-        && (start < scroll || start >= scroll + height)
-    {
-        scroll = start;
-    }
+    // `Paragraph::scroll` counts wrapped display rows, so convert the logical
+    // line index of the selected path with the same wrapper the render uses.
+    let (scroll, shown) = report_scroll(
+        &lines,
+        selected_start,
+        selected,
+        app.code.trace_shown,
+        app.code.trace_scroll,
+        height,
+        width,
+    );
     app.code.trace_scroll = scroll;
+    app.code.trace_shown = shown;
     f.render_widget(
         Paragraph::new(lines)
             .block(block)
@@ -314,6 +330,38 @@ fn draw_trace(f: &mut Frame, app: &mut App, area: Rect) {
             .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
         area,
     );
+}
+
+/// Wrapped display rows before `prefix`, using the same wrapper as rendering.
+fn display_rows(prefix: &[Line<'static>], width: u16) -> usize {
+    Paragraph::new(prefix.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+}
+
+/// Where the report should start and which selection that position belongs to.
+/// A newly selected path jumps to its heading; any other render keeps the
+/// manual scroll offset. `Paragraph::scroll` counts wrapped rows, so the
+/// logical line index is converted before comparing it with the viewport.
+fn report_scroll(
+    lines: &[Line<'static>],
+    selected_start: Option<usize>,
+    selected: usize,
+    shown: Option<usize>,
+    current: usize,
+    height: usize,
+    width: u16,
+) -> (usize, Option<usize>) {
+    let total = display_rows(lines, width).max(1);
+    let max_scroll = total.saturating_sub(height.max(1));
+    let mut scroll = current.min(max_scroll);
+    if shown != Some(selected) {
+        if let Some(start) = selected_start {
+            scroll = display_rows(&lines[..start], width).min(max_scroll);
+        }
+        return (scroll, Some(selected));
+    }
+    (scroll, shown)
 }
 
 #[expect(clippy::too_many_lines, reason = "the report is one coherent layout")]
@@ -655,7 +703,7 @@ mod tests {
             offset: 0,
             dev: "00:00".into(),
             inode: 0,
-            path: Some(path.to_string()),
+            path: Some(path.as_bytes().to_vec()),
         }
     }
 
@@ -691,6 +739,7 @@ mod tests {
             target: 0,
             text: text.to_string(),
             kind: RefKind::RipRelative,
+            loads: true,
         }
     }
 
@@ -875,6 +924,33 @@ mod tests {
             "{body}"
         );
         assert!(body.contains("register"), "{body}");
+    }
+
+    #[test]
+    fn report_scroll_counts_wrapped_display_rows() {
+        let lines = vec![
+            Line::from("0123456789abcdefghij"), // wraps at width 10
+            Line::from("selected"),
+            Line::from("tail"),
+        ];
+        let prefix_rows = display_rows(&lines[..1], 10);
+        assert!(prefix_rows > 1, "the long line must wrap");
+        let (scroll, shown) = report_scroll(&lines, Some(1), 0, None, 0, 2, 10);
+        assert_eq!(scroll, prefix_rows);
+        assert_eq!(shown, Some(0));
+    }
+
+    #[test]
+    fn report_scroll_keeps_a_manual_offset() {
+        let lines: Vec<Line<'static>> = (0..8).map(|i| Line::from(format!("line {i}"))).collect();
+        // Same selection as last render: a manual scroll is not snapped back.
+        let (scroll, shown) = report_scroll(&lines, Some(3), 0, Some(0), 2, 2, 80);
+        assert_eq!(scroll, 2);
+        assert_eq!(shown, Some(0));
+        // A selection change jumps to that path's heading.
+        let (scroll, shown) = report_scroll(&lines, Some(3), 1, Some(0), 2, 2, 80);
+        assert_eq!(scroll, 3);
+        assert_eq!(shown, Some(1));
     }
 
     #[test]
