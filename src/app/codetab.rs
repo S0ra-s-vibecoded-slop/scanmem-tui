@@ -340,13 +340,7 @@ impl CodeView {
             return MapsRefresh::Unchanged;
         };
         let Some(mappings) = read_process_maps(process) else {
-            self.mappings.clear();
-            self.selected_mapping = 0;
-            self.map_revision = self.map_revision.wrapping_add(1);
-            self.forget_analysis();
-            self.clear_code_window();
-            self.clear_data_window();
-            return MapsRefresh::Failed;
+            return self.invalidate_maps();
         };
         if mappings == self.mappings {
             return MapsRefresh::Unchanged;
@@ -380,6 +374,17 @@ impl CodeView {
         self.pointer_cache.clear();
         self.trace_cache.clear();
         self.clear_results();
+    }
+
+    /// Withdraws a snapshot that is unreadable or kept changing under us.
+    fn invalidate_maps(&mut self) -> MapsRefresh {
+        self.mappings.clear();
+        self.selected_mapping = 0;
+        self.map_revision = self.map_revision.wrapping_add(1);
+        self.forget_analysis();
+        self.clear_code_window();
+        self.clear_data_window();
+        MapsRefresh::Failed
     }
 
     /// Whether the disassembly window sits in a mapping that the new snapshot
@@ -753,8 +758,8 @@ enum TraceOutcome {
 }
 
 impl App {
-    /// Keeps the Code tab's maps in step with the target.
-    pub(super) fn reset_code(&mut self, process: Option<ProcessRef>) {
+    /// Stops and drops every Code worker whose snapshot is no longer valid.
+    fn cancel_code_jobs(&mut self) {
         if let Some(job) = self.xref_job.take() {
             job.control.cancel();
         }
@@ -764,26 +769,54 @@ impl App {
         if let Some(job) = self.trace_job.take() {
             job.control.cancel();
         }
+    }
+
+    /// Keeps the Code tab's maps in step with the target.
+    pub(super) fn reset_code(&mut self, process: Option<ProcessRef>) {
+        self.cancel_code_jobs();
         self.code.reset(process);
         self.last_maps = Instant::now();
     }
 
-    /// Re-reads Code's maps. A changed snapshot also rebinds the Code read
-    /// handle, so the hex and disassembly panes never read a previous image
-    /// through a stale `/proc/<pid>/mem` handle. The writable handle is
-    /// deliberately left alone: it must not follow an exec into a new image.
+    /// Re-reads Code's maps. The Code read handle is opened between two map
+    /// reads; the snapshot is accepted only when both reads agree, so the
+    /// descriptor and the table describe the same address space. A changed
+    /// snapshot also cancels workers whose results can no longer be published.
+    /// The writable handle is deliberately left alone: it must not follow an
+    /// exec into a new image.
     pub(super) fn refresh_code_maps(&mut self) -> bool {
-        let outcome = self.code.refresh_maps();
-        let changed = outcome == MapsRefresh::Changed;
-        if let Some(target) = &mut self.target
-            && (outcome != MapsRefresh::Unchanged || target.code_memory().is_err())
-        {
-            target.refresh_code_memory();
+        /// Bounded retries while an exec or a fast mmap/munmap keeps the
+        /// table moving under the open.
+        const ATTEMPTS: usize = 3;
+        if self.code.process.is_none() || self.target.is_none() {
+            return false;
+        }
+        let mut changed = false;
+        let mut stable = false;
+        for _ in 0..ATTEMPTS {
+            let outcome = self.code.refresh_maps();
+            if let Some(target) = &mut self.target {
+                target.refresh_code_memory();
+            }
+            if outcome == MapsRefresh::Failed {
+                self.cancel_code_jobs();
+                self.redraw = true;
+                return changed;
+            }
+            if self.code_maps_current() {
+                stable = true;
+                changed |= outcome == MapsRefresh::Changed;
+                break;
+            }
+            changed = true;
+        }
+        if !stable {
+            self.code.invalidate_maps();
+            changed = true;
         }
         if changed {
+            self.cancel_code_jobs();
             self.revalidate_code_windows();
-        }
-        if outcome != MapsRefresh::Unchanged {
             self.redraw = true;
         }
         changed
