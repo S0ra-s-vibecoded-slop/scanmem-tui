@@ -23,8 +23,9 @@ pub struct ProcessRef {
 }
 
 impl ProcessRef {
-    pub fn open(self) -> io::Result<MemIo> {
-        MemIo::open_checked(self.pid, self.start_time)
+    /// Opens a read-only handle for consumers that only inspect memory.
+    pub fn open_read_only(self) -> io::Result<MemIo> {
+        MemIo::open_checked_read_only(self.pid, self.start_time)
     }
 }
 
@@ -45,32 +46,26 @@ impl MemIo {
         })
     }
 
+    /// Opens `pid`'s memory read-only. Consumers that only inspect memory use
+    /// this so their handle cannot write even when permissions would allow it.
+    pub fn open_read_only(pid: u32) -> io::Result<MemIo> {
+        let file = File::open(format!("/proc/{pid}/mem"))?;
+        Ok(MemIo {
+            file,
+            writable: false,
+        })
+    }
+
     /// Opens `pid`'s memory only if it is still the process instance that
     /// had `start_time`. A recycled PID has a different start time, so a
     /// worker cannot read the replacement's bytes with the old maps.
     pub fn open_checked(pid: u32, start_time: Option<u64>) -> io::Result<MemIo> {
-        let expected = start_time.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the process identity is unknown; refusing to open its memory",
-            )
-        })?;
-        // Check before opening so a recycled PID is never opened at all, and
-        // again afterwards so a swap between the check and the open is caught.
-        if process_start_time(pid)? != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the process was replaced by another with the same PID",
-            ));
-        }
-        let memory = MemIo::open(pid)?;
-        if process_start_time(pid)? != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the process was replaced by another with the same PID",
-            ));
-        }
-        Ok(memory)
+        open_checked_with(pid, start_time, MemIo::open)
+    }
+
+    /// The read-only equivalent of [`MemIo::open_checked`].
+    pub fn open_checked_read_only(pid: u32, start_time: Option<u64>) -> io::Result<MemIo> {
+        open_checked_with(pid, start_time, MemIo::open_read_only)
     }
 
     pub fn read_into(&self, addr: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -94,6 +89,37 @@ impl MemIo {
         }
         self.file.write_all_at(data, addr)
     }
+}
+
+/// Runs the instance checks around `open`, so writable and read-only handles
+/// share exactly the same PID-reuse protection.
+fn open_checked_with(
+    pid: u32,
+    start_time: Option<u64>,
+    open: impl FnOnce(u32) -> io::Result<MemIo>,
+) -> io::Result<MemIo> {
+    let expected = start_time.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the process identity is unknown; refusing to open its memory",
+        )
+    })?;
+    // Check before opening so a recycled PID is never opened at all, and
+    // again afterwards so a swap between the check and the open is caught.
+    if process_start_time(pid)? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the process was replaced by another with the same PID",
+        ));
+    }
+    let memory = open(pid)?;
+    if process_start_time(pid)? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the process was replaced by another with the same PID",
+        ));
+    }
+    Ok(memory)
 }
 
 /// The kernel start time of `pid` in clock ticks since boot. Together with
@@ -159,5 +185,14 @@ mod tests {
         assert!(MemIo::open_checked(pid, None).is_err());
         assert!(MemIo::open_checked(pid, Some(start_time + 1)).is_err());
         assert!(MemIo::open_checked(pid, Some(start_time)).is_ok());
+        assert!(MemIo::open_checked_read_only(pid, None).is_err());
+        assert!(MemIo::open_checked_read_only(pid, Some(start_time + 1)).is_err());
+        let Ok(read_only) = MemIo::open_checked_read_only(pid, Some(start_time)) else {
+            return; // /proc/<pid>/mem is not readable here
+        };
+        assert!(
+            read_only.write(0, &[0]).is_err(),
+            "a read-only Code handle must not be able to write"
+        );
     }
 }

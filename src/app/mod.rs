@@ -129,13 +129,18 @@ fn open_target_memory(pid: u32, start_time: Option<u64>) -> Result<MemIo, String
     MemIo::open_checked(pid, start_time).map_err(|e| format!("cannot open /proc/{pid}/mem: {e}"))
 }
 
+fn open_target_code_memory(pid: u32, start_time: Option<u64>) -> Result<MemIo, String> {
+    MemIo::open_checked_read_only(pid, start_time)
+        .map_err(|e| format!("cannot open /proc/{pid}/mem: {e}"))
+}
+
 impl Target {
     pub fn attach(pid: u32, name: String) -> Target {
         // Capture the identity before opening the handle: if the PID changes
         // hands in between, the check inside `open_checked` rejects it.
         let start_time = crate::memio::process_start_time(pid).ok();
         let memory = open_target_memory(pid, start_time);
-        let code_memory = open_target_memory(pid, start_time);
+        let code_memory = open_target_code_memory(pid, start_time);
         Target {
             pid,
             name,
@@ -149,7 +154,7 @@ impl Target {
     /// an earlier open failed. Retrying on a later refresh matters because a
     /// transient permission or startup failure should not park Code forever.
     pub fn refresh_code_memory(&mut self) {
-        self.code_memory = open_target_memory(self.pid, self.start_time);
+        self.code_memory = open_target_code_memory(self.pid, self.start_time);
     }
 
     /// The identity a worker must re-check when it opens its own handle.

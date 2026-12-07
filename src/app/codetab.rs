@@ -39,6 +39,15 @@ pub enum AnalyzeRoute {
     Data,
 }
 
+/// What a maps re-read found. `Failed` means the snapshot is no longer
+/// readable, so nothing derived from the old one can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapsRefresh {
+    Unchanged,
+    Changed,
+    Failed,
+}
+
 pub fn analyze_route(mapping: &Mapping) -> AnalyzeRoute {
     if mapping.executable() {
         AnalyzeRoute::Code
@@ -153,6 +162,9 @@ pub enum JumpPane {
 pub struct Jump {
     pub addr: u64,
     pub pane: JumpPane,
+    /// Whether that hex pane was itself a jump destination. Restoring it must
+    /// keep the same `u` ownership instead of turning it into a fresh view.
+    pub was_jump_dest: bool,
 }
 
 /// A report put aside when a destination was opened. `later_jumps` counts
@@ -320,16 +332,24 @@ impl CodeView {
     }
 
     /// Re-reads the maps and keeps the sidebar selection on the same region.
-    /// Returns whether anything changed; a failed read leaves the old maps.
-    pub fn refresh_maps(&mut self) -> bool {
+    /// A failed read withdraws what was derived from the old snapshot: the
+    /// maps are no longer readable, so their panes and results cannot be
+    /// vouched for any more.
+    pub fn refresh_maps(&mut self) -> MapsRefresh {
         let Some(process) = self.process else {
-            return false;
+            return MapsRefresh::Unchanged;
         };
         let Some(mappings) = read_process_maps(process) else {
-            return false;
+            self.mappings.clear();
+            self.selected_mapping = 0;
+            self.map_revision = self.map_revision.wrapping_add(1);
+            self.forget_analysis();
+            self.clear_code_window();
+            self.clear_data_window();
+            return MapsRefresh::Failed;
         };
         if mappings == self.mappings {
-            return false;
+            return MapsRefresh::Unchanged;
         }
         let selected = self.selected_mapping().map(|mapping| mapping.start);
         // A window whose mapping was removed or replaced must not stay on
@@ -342,10 +362,7 @@ impl CodeView {
         self.map_revision = self.map_revision.wrapping_add(1);
         // Results are keyed by revision, so older entries can never be used
         // again; reclaim them now instead of waiting for the recent-list cap.
-        self.ref_cache.clear();
-        self.pointer_cache.clear();
-        self.trace_cache.clear();
-        self.clear_results();
+        self.forget_analysis();
         if stale_code {
             self.clear_code_window();
         }
@@ -354,7 +371,15 @@ impl CodeView {
         }
         let starts: Vec<u64> = self.executable().map(|mapping| mapping.start).collect();
         self.selected_mapping = maps::reselect_index(&starts, selected, self.selected_mapping);
-        true
+        MapsRefresh::Changed
+    }
+
+    /// Drops cached and displayed analysis from an older map snapshot.
+    fn forget_analysis(&mut self) {
+        self.ref_cache.clear();
+        self.pointer_cache.clear();
+        self.trace_cache.clear();
+        self.clear_results();
     }
 
     /// Whether the disassembly window sits in a mapping that the new snapshot
@@ -385,6 +410,28 @@ impl CodeView {
     fn clear_data_window(&mut self) {
         self.data = None;
         self.data_jump = false;
+    }
+
+    /// Whether any decoded instruction's bytes no longer match memory. A
+    /// mapping record that is unchanged does not prove its pages were not
+    /// rewritten (JIT and self-modifying code do that in place).
+    fn code_window_bytes_changed(&self, memory: &MemIo) -> bool {
+        let mut buf = [0_u8; 16];
+        self.lines.iter().any(|line| {
+            let Some(bytes) = buf.get_mut(..line.bytes.len()) else {
+                return true;
+            };
+            memory.read_into(line.addr, bytes).is_err() || bytes != line.bytes.as_slice()
+        })
+    }
+
+    /// The same check for the hex window's bytes and readability flags.
+    fn data_window_bytes_changed(&self, memory: &MemIo) -> bool {
+        let Some(data) = &self.data else {
+            return false;
+        };
+        let window = code::read_reporting(memory, data.window.start, data.window.bytes.len());
+        window.bytes != data.window.bytes || window.readable != data.window.readable
     }
 
     /// Drops scan and analysis rows computed against an older map snapshot.
@@ -726,16 +773,40 @@ impl App {
     /// through a stale `/proc/<pid>/mem` handle. The writable handle is
     /// deliberately left alone: it must not follow an exec into a new image.
     pub(super) fn refresh_code_maps(&mut self) -> bool {
-        let changed = self.code.refresh_maps();
+        let outcome = self.code.refresh_maps();
+        let changed = outcome == MapsRefresh::Changed;
         if let Some(target) = &mut self.target
-            && (changed || target.code_memory().is_err())
+            && (outcome != MapsRefresh::Unchanged || target.code_memory().is_err())
         {
             target.refresh_code_memory();
         }
         if changed {
+            self.revalidate_code_windows();
+        }
+        if outcome != MapsRefresh::Unchanged {
             self.redraw = true;
         }
         changed
+    }
+
+    /// Drops a retained code or hex window when its bytes no longer match
+    /// memory. A successful map read does not prove unchanged pages.
+    fn revalidate_code_windows(&mut self) {
+        let Some(memory) = self
+            .target
+            .as_ref()
+            .and_then(|target| target.code_memory().ok())
+        else {
+            self.code.clear_code_window();
+            self.code.clear_data_window();
+            return;
+        };
+        if self.code.code_window_bytes_changed(memory) {
+            self.code.clear_code_window();
+        }
+        if self.code.data_window_bytes_changed(memory) {
+            self.code.clear_data_window();
+        }
     }
 
     /// Whether the live maps still match the snapshot the Code view holds.
@@ -1051,6 +1122,7 @@ impl App {
             return Some(Jump {
                 addr: data.cursor,
                 pane: JumpPane::Data,
+                was_jump_dest: self.code.data_jump,
             });
         }
         self.code
@@ -1061,6 +1133,7 @@ impl App {
             .map(|addr| Jump {
                 addr,
                 pane: JumpPane::Code,
+                was_jump_dest: false,
             })
     }
 
@@ -1073,7 +1146,9 @@ impl App {
             // A hex address may also be executable: restore the pane, not
             // just the address, so the next `u` can reach the trace report.
             JumpPane::Data => {
-                self.show_data(point.addr);
+                if self.show_data(point.addr) {
+                    self.code.data_jump = point.was_jump_dest;
+                }
             }
         }
     }
@@ -2048,7 +2123,12 @@ impl App {
             }
             self.redraw = true;
         } else {
-            self.show_data(addr);
+            // Reloading the window is still the same hex pane: keep whether
+            // it was opened by a jump so `u` does not lose that return point.
+            let data_jump = self.code.data_jump;
+            if self.show_data(addr) {
+                self.code.data_jump = data_jump;
+            }
         }
     }
 
@@ -2233,7 +2313,7 @@ fn what(range: AddrRange, label: Option<String>) -> String {
 /// matches the snapshot the job was started from. The start-time check alone
 /// catches PID reuse, not mappings that changed under the same process.
 fn open_scan_handle(process: ProcessRef, mappings: &[Mapping]) -> Result<MemIo, String> {
-    let memory = process.open().map_err(|reason| {
+    let memory = process.open_read_only().map_err(|reason| {
         format!(
             "cannot open /proc/{}/mem: {reason} (try running as root)",
             process.pid
@@ -2568,6 +2648,53 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_map_refresh_withdraws_analysis() {
+        let mut view = CodeView::new();
+        view.pid = Some(u32::MAX);
+        view.process = Some(ProcessRef {
+            pid: u32::MAX,
+            start_time: Some(1),
+        });
+        view.mappings = crate::maps::parse_maps("1000-2000 r-xp 00000000 00:00 1 /bin/a\n");
+        view.lines.push(DecodedLine {
+            addr: 0x1000,
+            bytes: vec![0x90],
+            text: "nop".into(),
+            flow: code::Flow::Normal,
+            target: None,
+            mention: None,
+        });
+        view.view_lo = 0x1000;
+        view.view_hi = 0x2000;
+        view.data = Some(DataView {
+            window: code::ByteWindow {
+                start: 0x1000,
+                bytes: vec![0; 16],
+                readable: vec![true; 16],
+            },
+            lo: 0x1000,
+            hi: 0x2000,
+            perms: "r-xp".into(),
+            cursor: 0x1000,
+            per_row: 16,
+            scroll: 0,
+        });
+        view.refs.push(Reference {
+            addr: 0x1000,
+            target: 0x2000,
+            text: "mov".into(),
+            kind: RefKind::RipRelative,
+            loads: true,
+        });
+
+        assert_eq!(view.refresh_maps(), MapsRefresh::Failed);
+        assert_eq!(view.mappings.len(), 0);
+        assert!(view.lines.is_empty());
+        assert!(view.data.is_none());
+        assert!(view.refs.is_empty());
+    }
+
+    #[test]
     fn a_mapping_change_clears_results_and_caches() {
         let mut view = CodeView::new();
         let pid = std::process::id();
@@ -2608,7 +2735,7 @@ mod tests {
         view.remember_trace(report.clone());
         view.trace = Some(report);
 
-        assert!(view.refresh_maps());
+        assert_eq!(view.refresh_maps(), MapsRefresh::Changed);
         assert_eq!(view.refs.len(), 0);
         assert_eq!(view.ref_state.selected(), None);
         assert_eq!(view.pointers.len(), 0);
